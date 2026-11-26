@@ -75,11 +75,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          # Several inner runs can exist for one commit (a push run plus
+          # workflow_dispatch runs, or a re-run of an old push run, which
+          # keeps its original created_at). `--limit 1` picks the newest
+          # by created_at, which may be an already-finished run: the host
+          # then exits at once and tears down the agent while it is
+          # serving the run that is actually waiting. Prefer a run that is
+          # still active; otherwise take the most recently updated one.
           for i in $(seq 1 30); do
             sleep 3
             RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
               --workflow cirun-smoke-inner.yml --commit "$GITHUB_SHA" \
-              --limit 1 --json databaseId --jq '.[0].databaseId')
+              --limit 20 --json databaseId,status,updatedAt \
+              --jq '((map(select(.status != "completed")) | sort_by(.updatedAt) | last) // (sort_by(.updatedAt) | last)) | .databaseId // empty')
             if [ -n "${RUN_ID:-}" ] && [ "$RUN_ID" != "null" ]; then
               echo "INNER_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
               echo "inner run $RUN_ID matches commit $GITHUB_SHA"
@@ -219,11 +227,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
+          # Several inner runs can exist for one commit (a push run plus
+          # workflow_dispatch runs, or a re-run of an old push run, which
+          # keeps its original created_at). `--limit 1` picks the newest
+          # by created_at, which may be an already-finished run: the host
+          # then exits at once and tears down the agent while it is
+          # serving the run that is actually waiting. Prefer a run that is
+          # still active; otherwise take the most recently updated one.
           for i in $(seq 1 30); do
             sleep 3
             RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
               --workflow cirun-smoke-inner.yml --commit "$GITHUB_SHA" \
-              --limit 1 --json databaseId --jq '.[0].databaseId')
+              --limit 20 --json databaseId,status,updatedAt \
+              --jq '((map(select(.status != "completed")) | sort_by(.updatedAt) | last) // (sort_by(.updatedAt) | last)) | .databaseId // empty')
             if [ -n "${RUN_ID:-}" ] && [ "$RUN_ID" != "null" ]; then
               echo "INNER_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
               echo "inner run $RUN_ID matches commit $GITHUB_SHA"
@@ -275,8 +291,10 @@ jobs:
           mkdir -p agent-logs
           cp ~/Library/Logs/cirun-agent.log agent-logs/cirun-agent-mac.log 2>/dev/null || true
           cp ~/Library/Logs/cirun-agent.error.log agent-logs/cirun-agent-mac.error.log 2>/dev/null || true
+          # env_logger writes to stderr, so the agent's log lines land in
+          # the error log; stdout only carries the startup banner.
           echo "--- last 40 lines (full log in the uploaded artifact) ---"
-          tail -40 agent-logs/cirun-agent-mac.log || true
+          tail -40 agent-logs/cirun-agent-mac.error.log || true
 
       - name: Upload cirun-agent log
         if: always()
