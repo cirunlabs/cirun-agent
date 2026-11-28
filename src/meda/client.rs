@@ -129,9 +129,17 @@ impl MedaClient {
             .await
             .unwrap_or_else(|_| "Failed to read response body".to_string());
 
-        info!(
+        // A 503 (host full) repeats per retry; keep it out of info logs.
+        let level = if status == StatusCode::SERVICE_UNAVAILABLE {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            level,
             "VM Run API Response: Status = {}, Body = {}",
-            status, response_text
+            status,
+            response_text
         );
 
         classify_run_vm_response(status, retry_after.as_deref(), &response_text)?;

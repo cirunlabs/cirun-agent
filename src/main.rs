@@ -1,5 +1,6 @@
 mod api;
 mod bootstrap;
+mod capacity;
 mod cirun_client;
 mod config;
 mod docker;

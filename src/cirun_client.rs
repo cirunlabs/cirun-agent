@@ -39,6 +39,8 @@ pub struct CirunClient {
     /// `runners_to_delete` for a name still in `in_flight`, the agent ignores
     /// it instead of killing the half-built VM mid-spawn.
     pub in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Runners refused for host capacity, and when each may be retried.
+    capacity_waits: std::sync::Mutex<crate::capacity::CapacityWaits>,
     /// Executors available on this host, probed once at startup. `Arc` so it
     /// can be cheaply cloned into per-runner provision tasks.
     pub registry: Arc<crate::executor::registry::Registry>,
@@ -67,6 +69,7 @@ impl CirunClient {
             max_runners,
             runner_executors: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            capacity_waits: Default::default(),
             registry: Arc::new(crate::executor::registry::Registry::probe_filtered(
                 executor_filter,
             )),
@@ -329,9 +332,20 @@ impl CirunClient {
     pub(crate) async fn notify_event(&self, event: &crate::reporting::AgentEvent) {
         let url = format!("{}/agent", self.base_url);
 
-        info!(
+        // Capacity events repeat per attempt; the capacity wait logs the
+        // state change at info, so the per-attempt emit stays at debug.
+        let level = if event.kind == crate::reporting::EventKind::HostAtCapacity {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        };
+        log::log!(
+            level,
             "Emitting agent event runner={} kind={:?} severity={:?}: {}",
-            event.runner_name, event.kind, event.severity, event.title
+            event.runner_name,
+            event.kind,
+            event.severity,
+            event.title
         );
 
         let request_data = json!({
@@ -364,6 +378,14 @@ impl CirunClient {
     /// Snapshot of the in-flight provision name set. Held briefly under the
     /// mutex; callers that need to hold the lock longer should grab the guard
     /// directly. Returns an empty set if the mutex is poisoned (best-effort).
+    /// False while the runner is backing off after a host-at-capacity refusal.
+    fn capacity_ready(&self, runner_name: &str) -> bool {
+        self.capacity_waits
+            .lock()
+            .map(|w| w.ready(runner_name, std::time::Instant::now()))
+            .unwrap_or(true)
+    }
+
     fn in_flight_snapshot(&self) -> std::collections::HashSet<String> {
         self.in_flight.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -392,6 +414,17 @@ impl CirunClient {
 
         info!("Response status: {}", response.status());
         let json: ApiResponse = response.json().await?;
+
+        // A request the backend no longer lists was withdrawn: drop its
+        // capacity wait so nothing is retried for it later.
+        if let Ok(mut waits) = self.capacity_waits.lock() {
+            let listed: std::collections::HashSet<&str> = json
+                .runners_to_provision
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect();
+            waits.retain_listed(&listed);
+        }
 
         // Handle any runners that need deletion
         if !json.runners_to_delete.is_empty() {
@@ -480,6 +513,7 @@ impl CirunClient {
                     }
                 })
                 .filter(|r| self.is_runner_dispatchable(r))
+                .filter(|r| self.capacity_ready(&r.name))
                 .cloned()
                 .collect();
 
@@ -560,6 +594,22 @@ impl crate::reporting::ProvisionReporter for CirunClient {
         // be re-fanned on the next poll. Succeeded clears any prior
         // retry state. Failed bumps the counter for max_retries
         // accounting and the attempt number rides on the wire event.
+        //
+        // Capacity backoff: AtCapacity starts or extends the runner's wait;
+        // any other outcome means the host let the attempt through.
+        if let Ok(mut waits) = self.capacity_waits.lock() {
+            match &event {
+                ProvisionEvent::AtCapacity {
+                    runner_name,
+                    message,
+                    ..
+                } => waits.record_full(runner_name, message, std::time::Instant::now()),
+                ProvisionEvent::Succeeded { runner_name }
+                | ProvisionEvent::Failed { runner_name, .. } => {
+                    waits.clear(runner_name, "host accepted the provision attempt")
+                }
+            }
+        }
         let attempt = match &event {
             ProvisionEvent::Succeeded { runner_name } => {
                 self.clear_retry(runner_name);
@@ -646,6 +696,7 @@ mod tests {
             max_runners: None,
             runner_executors: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            capacity_waits: Default::default(),
             registry,
         }
     }
@@ -755,6 +806,155 @@ mod tests {
             !client.is_runner_dispatchable(&runner),
             "agent without docker must not accept a docker-tagged runner"
         );
+    }
+
+    /// Minimal HTTP stub of the cirun api: answers every request with the
+    /// JSON currently in `body`. Returns the base url and the body handle.
+    async fn stub_api() -> (String, Arc<StdMutex<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = Arc::new(StdMutex::new(
+            r#"{"runners_to_provision":[],"runners_to_delete":[]}"#.to_string(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shared = Arc::clone(&body);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    // Read headers, then the declared body, before replying.
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_lowercase();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let reply = shared.lock().unwrap().clone();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (url, body)
+    }
+
+    fn listing(runners: &[RunnerToProvision]) -> String {
+        let list: Vec<_> = runners
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": r.name, "provision_script": r.provision_script,
+                    "image": r.image, "os": r.os, "login": {"username": "runner", "password": "p"},
+                    "executor": r.executor,
+                })
+            })
+            .collect();
+        json!({"runners_to_provision": list, "runners_to_delete": []}).to_string()
+    }
+
+    async fn client_with_stub() -> (CirunClient, Arc<StdMutex<String>>) {
+        let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
+        execs.insert(ExecutorKind::Docker, Arc::new(RecordingExecutor::new()));
+        let mut client = test_client(Arc::new(Registry::from_executors(execs)));
+        let (url, body) = stub_api().await;
+        client.base_url = url;
+        (client, body)
+    }
+
+    async fn report_at_capacity(client: &CirunClient, name: &str, times: usize) {
+        use crate::reporting::{ProvisionEvent, ProvisionReporter};
+        for _ in 0..times {
+            client
+                .report(ProvisionEvent::AtCapacity {
+                    runner_name: name.into(),
+                    code: "CPU_EXHAUSTED".into(),
+                    message: "CPU exhausted".into(),
+                    retry_after_secs: 10,
+                })
+                .await;
+        }
+    }
+
+    /// Runner names this poll handed to the provisioner.
+    async fn poll(client: &mut CirunClient) -> Vec<String> {
+        let mut set = JoinSet::new();
+        let mut in_flight = std::collections::HashSet::new();
+        client
+            .manage_runner_lifecycle(&mut set, &mut in_flight)
+            .await
+            .expect("poll ok");
+        set.abort_all();
+        let mut names: Vec<_> = in_flight.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn runner_backing_off_for_capacity_is_not_retried_on_the_next_poll() {
+        let (mut client, body) = client_with_stub().await;
+        let waiting = make_runner("cirun-wait", "linux", Some("docker"));
+        let other = make_runner("cirun-other", "linux", Some("docker"));
+        *body.lock().unwrap() = listing(&[waiting, other]);
+
+        // Six refusals put the next attempt 30 s out, far beyond this test.
+        report_at_capacity(&client, "cirun-wait", 6).await;
+
+        assert_eq!(poll(&mut client).await, vec!["cirun-other".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn withdrawn_request_drops_its_capacity_wait() {
+        let (mut client, body) = client_with_stub().await;
+        let runner = make_runner("cirun-gone", "linux", Some("docker"));
+        report_at_capacity(&client, "cirun-gone", 6).await;
+
+        // Backend stops listing it: nothing is created.
+        *body.lock().unwrap() = listing(&[]);
+        assert!(poll(&mut client).await.is_empty());
+
+        // If it is ever listed again it starts fresh, with no leftover wait.
+        *body.lock().unwrap() = listing(&[runner]);
+        assert_eq!(poll(&mut client).await, vec!["cirun-gone".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn non_capacity_outcome_ends_the_capacity_wait() {
+        use crate::reporting::{ProvisionEvent, ProvisionReporter};
+        let (mut client, body) = client_with_stub().await;
+        *body.lock().unwrap() = listing(&[make_runner("cirun-r", "linux", Some("docker"))]);
+        report_at_capacity(&client, "cirun-r", 6).await;
+
+        // The host let the attempt through (it then failed for another reason).
+        client
+            .report(ProvisionEvent::Failed {
+                runner_name: "cirun-r".into(),
+                error: "boom".into(),
+                diagnostics: serde_json::Map::new(),
+            })
+            .await;
+
+        assert_eq!(poll(&mut client).await, vec!["cirun-r".to_string()]);
     }
 
     /// Sanity: looking up a runner that was never bound falls back to the
