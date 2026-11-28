@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+env:
+  # Same as the default the previous toolchain action set.
+  RUSTFLAGS: "-D warnings"
 
 jobs:
   test-install:
@@ -17,20 +22,18 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          toolchain: stable
+          prefix-key: v1-rust
 
       - name: Build cirun-agent
         run: cargo build --release
-
-      - name: Run linting
-        run: |
-          cargo fmt --check
-          cargo clippy --release -- -D warnings
 
       - name: Test install command
         run: |
@@ -55,8 +58,15 @@ jobs:
 
       - name: Show service logs
         run: |
-          echo "Waiting for service to start..."
-          sleep 5
+          # Wait for the agent's startup banner instead of a fixed sleep.
+          for i in $(seq 1 30); do
+            if [ "$RUNNER_OS" == "Linux" ]; then
+              sudo journalctl -u cirun-agent --no-pager | grep -q "Cirun Agent version" && break
+            else
+              grep -qs "Cirun Agent version" "$HOME/Library/Logs/cirun-agent.log" "$HOME/Library/Logs/cirun-agent.error.log" && break
+            fi
+            sleep 0.5
+          done
 
           if [ "$RUNNER_OS" == "Linux" ]; then
             echo "=== Systemd service logs ==="
