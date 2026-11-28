@@ -76,6 +76,24 @@ Measured from the step timings and logs of the last push to `main`
    working cache the agent crate rebuilds in ~5 s, less than an artifact
    upload + download, and it would serialise jobs that now run in parallel.
    Runner queue time: 1-2 s.
+9. **The smoke test can pass on another agent.** In the first run on
+   `ci-speed`, both inner jobs were served by an agent that was neither
+   of that run's two agents, and started before that run's linux agent
+   was up. Any agent on the same cirun account can take the runner, and
+   the host only checked that the inner job went green. The wait script
+   now compares the `Agent ID` in the inner job's log with the host's
+   own agent: a mismatch fails the linux leg, and is a warning on the
+   macOS leg (finding 4 means it would always fail there).
+10. **Toolchain download, 6-11 s per job.** Rust 1.100.1 came out on
+    2026-11-25; the runner images still ship 1.100.0, so
+    `dtolnay/rust-toolchain@stable` downloads it in every job. Using the
+    preinstalled toolchain would save this, at the cost of testing
+    against the runner image's Rust (days behind a new stable) instead
+    of the newest stable. Not changed: that is a policy choice.
+11. **macOS runner queue.** In the first `ci-speed` round, macOS jobs
+    queued 40-84 s (several macOS jobs at once on the account's macOS
+    concurrency limit); in the second round 1-3 s. Not controllable from
+    the workflows beyond running fewer macOS jobs at once.
 
 ## Changes (lowest effort first)
 
@@ -89,7 +107,51 @@ Measured from the step timings and logs of the last push to `main`
 4. cirun-smoke-host: pull the runner image during the build; poll the
    inner job every 2 s from the first second, with the same 2 min pickup
    and 10 min run budgets, in one shared script for both legs.
+5. cirun-smoke-host: check that this host's agent served the inner job
+   (finding 9).
 
 ## Results
 
-See the end of this file (filled in after the runs on `ci-speed`).
+Runs on `ci-speed`, same commit, dispatched together. "Cold" is the
+first run on the new cache key (equal to a push after the caches were
+evicted); "warm" is the normal case. Job run time, excluding queue,
+unless noted.
+
+| Job | Before (main) | After, cold | After, warm |
+|---|---|---|---|
+| Lint | 21 s | 40 s | 23 s |
+| Build | 49 s | 51 s | 15 s |
+| Test Service Installation, ubuntu | 94 s | 74 s | 35 s |
+| Test Service Installation, macOS | 149 s | 125 s | 35 s |
+| ci-docker, ubuntu | 52 s | 68 s | 29 s |
+| ci-docker, macOS | 285 s | 117 s | 23 s |
+| cirun-smoke-host, linux | 118 s | 76 s* | 99 s |
+| cirun-smoke-host, macOS | 369 s | 481 s | 296 s |
+| cirun-smoke-inner (workflow, incl. queue) | 113 s | 62 s* | 97 s |
+
+\* served by a foreign agent (finding 9), so not a valid measurement.
+
+Push to all green: ~6 min before, ~5 min after, set by the macOS smoke
+leg. Without it, ~100 s.
+
+## What is still above 1 minute, and why
+
+- **cirun-smoke-host, macOS (~5 min).** colima boot under TCG
+  emulation: 245 s in the warm run. Nested virtualisation is not
+  available on hosted macOS runners, so there is no faster docker
+  daemon to boot there. What this leg proves today is only that the
+  macOS agent installs, sees docker and polls cirun (finding 4); the
+  part that would need docker, serving a runner, never happens. Options
+  for the owner: (a) keep it as is; (b) drop colima from it and keep the
+  launchd install + API poll check, ~40 s; (c) make the leg real first,
+  which needs cirun to route a pool to a specific agent (product).
+- **cirun-smoke-host linux / cirun-smoke-inner (~100 s).** Warm
+  timeline from push: 27 s job setup + toolchain + cache + build,
+  6 s agent start (it installs and starts meda even though only docker
+  is used: product behaviour), ~9 s container start, ~14 s until the
+  GitHub runner in the container registers (the image downloads the
+  runner at start: image behaviour), then the inner job: 31 s of it is
+  the docker-in-docker wait that times out (finding 5, product/image),
+  plus ~4 s for the host to see completion and check the agent ID.
+  With finding 5 fixed this is ~65 s; with the toolchain download
+  (finding 10) also gone, ~55 s.
