@@ -7,12 +7,21 @@
 #
 # Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SHA.
 #
+# AGENT_ID is the ID this host's cirun-agent logged at startup. Any
+# agent on the same cirun account can take the inner job, so a green
+# inner job alone does not show that the agent built from this commit
+# served it. After the job succeeds, its log ("Agent ID: ...") is
+# compared with AGENT_ID. AGENT_MISMATCH=error (default) fails on a
+# mismatch; AGENT_MISMATCH=warn only reports it.
+#
 # Two budgets: if the job is still queued PICKUP_SECS after the agent
 # came up, cirun never handed the runner to an agent, so fail fast
 # instead of hanging; once picked up, it gets RUN_SECS to finish.
 set -euo pipefail
 
 JOB_NAME="$1"
+AGENT_ID="${AGENT_ID:?AGENT_ID must be set}"
+AGENT_MISMATCH="${AGENT_MISMATCH:-error}"
 PICKUP_SECS="${PICKUP_SECS:-120}"
 RUN_SECS="${RUN_SECS:-600}"
 POLL_SECS="${POLL_SECS:-2}"
@@ -55,9 +64,11 @@ while :; do
     last=$state
   fi
   if [ "$status" = "completed" ]; then
-    [ "$conclusion" = "success" ] && exit 0
-    echo "::error::$JOB_NAME conclusion=$conclusion"
-    exit 1
+    if [ "$conclusion" != "success" ]; then
+      echo "::error::$JOB_NAME conclusion=$conclusion"
+      exit 1
+    fi
+    break
   fi
   if [ -z "$picked_up_at" ] && [ -n "$status" ] && [ "$status" != "queued" ]; then
     picked_up_at=$SECONDS
@@ -72,3 +83,25 @@ while :; do
   fi
   sleep "$POLL_SECS"
 done
+
+# The job log can lag the completed status by a few seconds.
+served_by=""
+deadline=$((SECONDS + 60))
+while [ -z "$served_by" ] && [ "$SECONDS" -lt "$deadline" ]; do
+  job_id=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+    --jq ".jobs[] | select(.name==\"$JOB_NAME\") | .databaseId")
+  served_by=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --job "$job_id" --log 2>/dev/null \
+    | grep -o -m1 'Agent ID: [0-9a-f-]*' | cut -d' ' -f3 || true)
+  [ -n "$served_by" ] || sleep "$POLL_SECS"
+done
+if [ "$served_by" = "$AGENT_ID" ]; then
+  echo "$JOB_NAME was served by this host's agent ($AGENT_ID)"
+  exit 0
+fi
+msg="$JOB_NAME was served by agent '${served_by:-unknown}', not this host's agent $AGENT_ID"
+if [ "$AGENT_MISMATCH" = "warn" ]; then
+  echo "::warning::$msg"
+  exit 0
+fi
+echo "::error::$msg"
+exit 1

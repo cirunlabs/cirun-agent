@@ -87,6 +87,14 @@ jobs:
           done
           systemctl is-active --quiet cirun-agent
           sudo journalctl -u cirun-agent --no-pager | grep -E "Cirun Agent version|Agent ID|OS|Cirun API URL" | head -8
+          # Recorded so the wait step can check this agent served the job.
+          for i in $(seq 1 30); do
+            AGENT_ID=$(sudo journalctl -u cirun-agent --no-pager | grep -o -m1 'Agent ID: [0-9a-f-]*' | cut -d' ' -f3 || true)
+            [ -n "$AGENT_ID" ] && break
+            sleep 0.5
+          done
+          test -n "$AGENT_ID"
+          echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
       - name: Wait for inner (linux docker) to complete
         env:
@@ -186,10 +194,23 @@ jobs:
           # Tail the log file the plist sends StandardOutPath to.
           sleep 5
           tail -40 ~/Library/Logs/cirun-agent.log || true
+          # env_logger writes to stderr, i.e. the error log.
+          for i in $(seq 1 30); do
+            AGENT_ID=$(grep -o -m1 'Agent ID: [0-9a-f-]*' ~/Library/Logs/cirun-agent.error.log 2>/dev/null | cut -d' ' -f3 || true)
+            [ -n "$AGENT_ID" ] && break
+            sleep 0.5
+          done
+          test -n "$AGENT_ID"
+          echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
       - name: Wait for inner (mac docker) to complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # cirun gives the runner to whichever agent polls first, and the
+          # linux leg's agent is up minutes earlier, so this job has so far
+          # always been served by it. Report that instead of failing until
+          # a pool can be pinned to one agent.
+          AGENT_MISMATCH: warn
         run: .github/scripts/wait-for-inner-job.sh "inner (mac docker)"
 
       - name: Capture cirun-agent log
