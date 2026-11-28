@@ -285,9 +285,13 @@ pub async fn provision_single_runner(
                 message,
                 retry_after_secs,
             }) => {
-                info!(
+                // Per attempt, so debug; the capacity wait logs state changes.
+                log::debug!(
                     "Host at capacity for runner {}: {} ({}). Retry-After {}s",
-                    runner.name, message, code, retry_after_secs
+                    runner.name,
+                    message,
+                    code,
+                    retry_after_secs
                 );
                 ProvisionOutcome::HostFull {
                     code,
