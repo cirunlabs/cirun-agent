@@ -1010,10 +1010,15 @@ mod poll_body_tests {
     use crate::test_support::FakeApi;
 
     async fn poll_body(images_json: &'static str) -> serde_json::Value {
+        poll_body_with(images_json, false).await
+    }
+
+    async fn poll_body_with(images_json: &'static str, force_windows: bool) -> serde_json::Value {
         let api = FakeApi::start("10.99.0.2", images_json).await;
         let meda = crate::executor::meda::MedaExecutor::with_client(
             crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
-        );
+        )
+        .force_windows(force_windows);
         let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
         execs.insert(ExecutorKind::Meda, Arc::new(meda));
         let mut client = CirunClient {
@@ -1112,5 +1117,16 @@ mod poll_body_tests {
         let body =
             poll_body(r#"{"images":[{"name":"windows-tools","tag":"x","os":"ubuntu"}]}"#).await;
         assert!(body.get("executor_oses").is_none(), "{body}");
+    }
+
+    /// `CIRUN_MEDA_WINDOWS=1` serves Windows even when no image looks like it
+    /// (e.g. meda's image list does not show the Windows image).
+    #[tokio::test]
+    async fn forced_windows_advertises_windows_without_a_windows_image() {
+        let body = poll_body_with(r#"{"images":[]}"#, true).await;
+        assert_eq!(
+            body["executor_oses"],
+            serde_json::json!({"meda": ["linux", "windows"]})
+        );
     }
 }

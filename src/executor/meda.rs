@@ -36,6 +36,11 @@ pub struct MedaExecutor {
     /// first allocation. Lazy because reconcile needs an async list_vms call
     /// and new() is sync.
     gpu_reconciled: OnceCell<()>,
+    /// `CIRUN_MEDA_WINDOWS=1`: serve Windows whatever meda's image list says.
+    force_windows: bool,
+    /// What made Windows servable at the last poll (`None`: Linux only), so
+    /// a change is logged once instead of every poll.
+    windows_trigger: std::sync::Mutex<Option<String>>,
 }
 
 impl MedaExecutor {
@@ -46,6 +51,8 @@ impl MedaExecutor {
             client: Arc::new(client),
             gpus: Arc::new(GpuAllocator::new(discover_host_gpus())),
             gpu_reconciled: OnceCell::new(),
+            force_windows: std::env::var("CIRUN_MEDA_WINDOWS").is_ok_and(|v| v == "1"),
+            windows_trigger: std::sync::Mutex::new(None),
         })
     }
 
@@ -57,6 +64,31 @@ impl MedaExecutor {
             client: Arc::new(client),
             gpus: Arc::new(GpuAllocator::new(Vec::new())),
             gpu_reconciled: OnceCell::new(),
+            force_windows: false,
+            windows_trigger: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_windows(mut self, force: bool) -> Self {
+        self.force_windows = force;
+        self
+    }
+
+    /// What makes Windows servable right now, if anything.
+    async fn find_windows_trigger(&self) -> Option<String> {
+        if self.force_windows {
+            return Some("CIRUN_MEDA_WINDOWS=1".to_string());
+        }
+        match self.client.list_images().await {
+            Ok(images) => images
+                .iter()
+                .find(|i| i.is_windows())
+                .map(|i| format!("image {}", i.reference())),
+            Err(e) => {
+                log::debug!("meda list_images failed, serving linux only: {e:?}");
+                None
+            }
         }
     }
 
@@ -200,13 +232,20 @@ impl Executor for MedaExecutor {
     }
 
     async fn extra_oses(&self) -> Vec<&'static str> {
-        match self.client.list_images().await {
-            Ok(images) if images.iter().any(|i| i.is_windows()) => vec!["windows"],
-            Ok(_) => Vec::new(),
-            Err(e) => {
-                log::debug!("meda list_images failed, serving linux only: {e:?}");
-                Vec::new()
+        let trigger = self.find_windows_trigger().await;
+        if let Ok(mut last) = self.windows_trigger.lock() {
+            if *last != trigger {
+                match &trigger {
+                    Some(t) => log::info!("meda serves windows: yes ({t})"),
+                    None => log::info!("meda serves windows: no (no Windows image found)"),
+                }
+                *last = trigger.clone();
             }
+        }
+        if trigger.is_some() {
+            vec!["windows"]
+        } else {
+            Vec::new()
         }
     }
 
