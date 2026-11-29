@@ -40,7 +40,9 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
 
       - name: Verify docker daemon
         run: |
@@ -48,8 +50,24 @@ jobs:
           docker version
           docker info | head -10
 
+      - name: Pull the runner image in the background
+        # The agent's `docker run` would pull it after the build and the
+        # agent start; pulling it now overlaps the ~15 s download with
+        # the build. The container is still created by the agent.
+        run: |
+          set -eu
+          images=$(sed -n 's/^ *machine_image: *"\(.*\)"/\1/p' .cirun.yml | sort -u)
+          test -n "$images"
+          for image in $images; do
+            echo "pulling $image"
+            nohup docker pull "$image" >> "$RUNNER_TEMP/runner-image-pull.log" 2>&1 &
+          done
+
       - name: Build cirun-agent (release)
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          echo "--- runner image pull so far ---"
+          cat "$RUNNER_TEMP/runner-image-pull.log"
 
       - name: Install cirun-agent as systemd service (from this branch)
         env:
@@ -69,71 +87,19 @@ jobs:
           done
           systemctl is-active --quiet cirun-agent
           sudo journalctl -u cirun-agent --no-pager | grep -E "Cirun Agent version|Agent ID|OS|Cirun API URL" | head -8
-
-      - name: Resolve cirun-smoke-inner run
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # Several inner runs can exist for one commit (a push run plus
-          # workflow_dispatch runs, or a re-run of an old push run, which
-          # keeps its original created_at). `--limit 1` picks the newest
-          # by created_at, which may be an already-finished run: the host
-          # then exits at once and tears down the agent while it is
-          # serving the run that is actually waiting. Prefer a run that is
-          # still active; otherwise take the most recently updated one.
+          # Recorded so the wait step can check this agent served the job.
           for i in $(seq 1 30); do
-            sleep 3
-            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
-              --workflow cirun-smoke-inner.yml --commit "$GITHUB_SHA" \
-              --limit 20 --json databaseId,status,updatedAt \
-              --jq '((map(select(.status != "completed")) | sort_by(.updatedAt) | last) // (sort_by(.updatedAt) | last)) | .databaseId // empty')
-            if [ -n "${RUN_ID:-}" ] && [ "$RUN_ID" != "null" ]; then
-              echo "INNER_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
-              echo "inner run $RUN_ID matches commit $GITHUB_SHA"
-              exit 0
-            fi
+            AGENT_ID=$(sudo journalctl -u cirun-agent --no-pager | grep -o -m1 'Agent ID: [0-9a-f-]*' | cut -d' ' -f3 || true)
+            [ -n "$AGENT_ID" ] && break
+            sleep 0.5
           done
-          echo "::error::no cirun-smoke-inner run found for $GITHUB_SHA"
-          exit 1
+          test -n "$AGENT_ID"
+          echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
-      - name: Wait for inner-linux job to complete
+      - name: Wait for inner (linux docker) to complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # Two-phase wait. The agent is already registered by now, so if
-          # cirun is going to dispatch the runner it does so within ~25s.
-          # Phase 1: give it 2 min to leave 'queued'; if it hasn't been
-          # picked up by then, dispatch is stuck — fail fast instead of
-          # hanging 20+ min. Phase 2: once running, allow it to finish.
-          PICKUP_ITERS=24   # 24 x 5s = 2 min to get picked up
-          RUN_ITERS=120     # then 120 x 5s = 10 min to run to completion
-          picked_up=false
-          i=0
-          while [ "$i" -lt "$((PICKUP_ITERS + RUN_ITERS))" ]; do
-            i=$((i + 1))
-            sleep 5
-            STATE=$(gh run view "$INNER_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              --json jobs --jq '.jobs[] | select(.name=="inner (linux docker)") | {s:.status,c:.conclusion}')
-            STATUS=$(echo "$STATE" | jq -r .s)
-            CONCL=$(echo "$STATE" | jq -r .c)
-            echo "iter $i inner-linux status=$STATUS conclusion=$CONCL"
-            if [ "$STATUS" = "completed" ]; then
-              [ "$CONCL" = "success" ] && exit 0
-              echo "::error::inner-linux conclusion=$CONCL"
-              exit 1
-            fi
-            if [ "$STATUS" != "queued" ]; then
-              picked_up=true
-            fi
-            if [ "$picked_up" = false ] && [ "$i" -ge "$PICKUP_ITERS" ]; then
-              echo "::error::inner-linux still queued after 2 min — cirun never dispatched the runner to an agent"
-              exit 1
-            fi
-          done
-          echo "::error::timeout waiting for inner-linux to finish running"
-          exit 1
+        run: .github/scripts/wait-for-inner-job.sh "inner (linux docker)"
 
       - name: Capture cirun-agent journal
         if: always()
@@ -162,9 +128,16 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
 
       - name: Install colima + docker (cross-arch TCG)
+        # Hosted macos-latest (arm64) does not expose Hypervisor.framework
+        # to the runner VM, so qemu cannot use hvf, and brew's lima 2.x
+        # panics in its qemu driver there. lima 1.2.3 + colima 0.8.4 from
+        # the release tarballs (SHA256-checked) with an x86_64 guest
+        # boots under TCG software emulation: slow (~4 min), but it works.
         run: |
           set -eux
           brew install qemu docker
@@ -221,69 +194,24 @@ jobs:
           # Tail the log file the plist sends StandardOutPath to.
           sleep 5
           tail -40 ~/Library/Logs/cirun-agent.log || true
-
-      - name: Resolve cirun-smoke-inner run
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # Several inner runs can exist for one commit (a push run plus
-          # workflow_dispatch runs, or a re-run of an old push run, which
-          # keeps its original created_at). `--limit 1` picks the newest
-          # by created_at, which may be an already-finished run: the host
-          # then exits at once and tears down the agent while it is
-          # serving the run that is actually waiting. Prefer a run that is
-          # still active; otherwise take the most recently updated one.
+          # env_logger writes to stderr, i.e. the error log.
           for i in $(seq 1 30); do
-            sleep 3
-            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
-              --workflow cirun-smoke-inner.yml --commit "$GITHUB_SHA" \
-              --limit 20 --json databaseId,status,updatedAt \
-              --jq '((map(select(.status != "completed")) | sort_by(.updatedAt) | last) // (sort_by(.updatedAt) | last)) | .databaseId // empty')
-            if [ -n "${RUN_ID:-}" ] && [ "$RUN_ID" != "null" ]; then
-              echo "INNER_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
-              echo "inner run $RUN_ID matches commit $GITHUB_SHA"
-              exit 0
-            fi
+            AGENT_ID=$(grep -o -m1 'Agent ID: [0-9a-f-]*' ~/Library/Logs/cirun-agent.error.log 2>/dev/null | cut -d' ' -f3 || true)
+            [ -n "$AGENT_ID" ] && break
+            sleep 0.5
           done
-          echo "::error::no cirun-smoke-inner run found for $GITHUB_SHA"
-          exit 1
+          test -n "$AGENT_ID"
+          echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
-      - name: Wait for inner-mac job to complete
+      - name: Wait for inner (mac docker) to complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # Two-phase wait — see the linux job for the rationale. Phase 1
-          # fails fast if cirun hasn't dispatched the runner within 2 min
-          # of the agent being up; phase 2 lets a picked-up job finish.
-          PICKUP_ITERS=24   # 24 x 5s = 2 min to get picked up
-          RUN_ITERS=120     # then 120 x 5s = 10 min to run to completion
-          picked_up=false
-          i=0
-          while [ "$i" -lt "$((PICKUP_ITERS + RUN_ITERS))" ]; do
-            i=$((i + 1))
-            sleep 5
-            STATE=$(gh run view "$INNER_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              --json jobs --jq '.jobs[] | select(.name=="inner (mac docker)") | {s:.status,c:.conclusion}')
-            STATUS=$(echo "$STATE" | jq -r .s)
-            CONCL=$(echo "$STATE" | jq -r .c)
-            echo "iter $i inner-mac status=$STATUS conclusion=$CONCL"
-            if [ "$STATUS" = "completed" ]; then
-              [ "$CONCL" = "success" ] && exit 0
-              echo "::error::inner-mac conclusion=$CONCL"
-              exit 1
-            fi
-            if [ "$STATUS" != "queued" ]; then
-              picked_up=true
-            fi
-            if [ "$picked_up" = false ] && [ "$i" -ge "$PICKUP_ITERS" ]; then
-              echo "::error::inner-mac still queued after 2 min — cirun never dispatched the runner to an agent"
-              exit 1
-            fi
-          done
-          echo "::error::timeout waiting for inner-mac to finish running"
-          exit 1
+          # cirun gives the runner to whichever agent polls first, and the
+          # linux leg's agent is up minutes earlier, so this job has so far
+          # always been served by it. Report that instead of failing until
+          # a pool can be pinned to one agent.
+          AGENT_MISMATCH: warn
+        run: .github/scripts/wait-for-inner-job.sh "inner (mac docker)"
 
       - name: Capture cirun-agent log
         if: always()
