@@ -122,8 +122,12 @@ ExecStart=
 ExecStart=/usr/local/bin/cirun-agent --verbose
 ```
 
-The agent starts `meda serve --port 7777` from `CIRUN_MEDA_BIN` only when no
-`meda serve` process is running, so stop any older `meda serve` first. Then
+The agent asks meda's API (`GET http://127.0.0.1:7777/api/v1/vms`) whether it
+is up. If it answers, the agent uses it as is, whichever meda build that is, so
+stop any older `meda serve` (or run the Windows build as its own unit). If it
+does not answer, the agent starts `meda serve --port 7777` from
+`CIRUN_MEDA_BIN`, waits up to 30 s for it, and checks every 10 s from then on,
+starting it again whenever the API stops answering. Then
 `systemctl daemon-reload && systemctl restart cirun-agent` and watch
 `journalctl -u cirun-agent -f` for `meda serves windows: yes (CIRUN_MEDA_WINDOWS=1)`
 and the `windows provision:` lines.
