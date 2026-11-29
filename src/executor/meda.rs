@@ -194,6 +194,16 @@ impl Executor for MedaExecutor {
         if !devices.is_empty() {
             log::info!("VM '{}' leasing GPUs: {devices:?}", spec.name);
         }
+        if is_windows(Some(&spec.os)) {
+            log::info!(
+                "windows provision: creating VM '{}' from image '{}' (cold boot, {} vCPU, {}G RAM, {}G disk)",
+                spec.name,
+                spec.image,
+                spec.cpu,
+                spec.memory_gb,
+                spec.disk_gb
+            );
+        }
         let req = build_run_request(spec, devices);
         // Map admission-control 503s onto ProvisionError::HostFull so
         // the provision flow can signal "at capacity" upstream without
@@ -292,6 +302,7 @@ impl Executor for MedaExecutor {
         .map_err(|e| ProvisionError::transient(format!("ssh target: {e}")))?;
 
         if is_windows(Some(&spec.os)) {
+            log::info!("windows provision: VM '{}' has IP {ip}", spec.name);
             let ctx = crate::windows_push::WindowsPushContext {
                 vm_name: &spec.name,
                 vm_ip: &ip,
