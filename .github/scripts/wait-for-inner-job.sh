@@ -66,10 +66,6 @@ while :; do
     last=$state
   fi
   if [ "$status" = "completed" ]; then
-    if [ "$conclusion" != "success" ]; then
-      echo "::error::$JOB_NAME conclusion=$conclusion"
-      exit 1
-    fi
     break
   fi
   if [ -z "$picked_up_at" ] && [ -n "$status" ] && [ "$status" != "queued" ]; then
@@ -86,19 +82,30 @@ while :; do
   sleep "$POLL_SECS"
 done
 
-# The job log can lag the completed status by a few seconds.
+# Which agent served the job is checked whatever the job's result, so
+# a failing inner job still shows whether routing worked. The per-job
+# log API is used because `gh run view --log` refuses while other jobs
+# of the run are still going. The log can lag the completed status by
+# a few seconds.
+job_id=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+  --jq ".jobs[] | select(.name==\"$JOB_NAME\") | .databaseId")
 served_by=""
 deadline=$((SECONDS + 60))
 while [ -z "$served_by" ] && [ "$SECONDS" -lt "$deadline" ]; do
-  job_id=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
-    --jq ".jobs[] | select(.name==\"$JOB_NAME\") | .databaseId")
-  served_by=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --job "$job_id" --log 2>/dev/null \
+  served_by=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+      "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" 2>/dev/null \
     | grep -o -m1 'Agent ID: [0-9a-f-]*' | cut -d' ' -f3 || true)
   [ -n "$served_by" ] || sleep "$POLL_SECS"
 done
+rc=0
 if [ "$served_by" = "$AGENT_ID" ]; then
   echo "$JOB_NAME was served by this host's agent ($AGENT_ID)"
-  exit 0
+else
+  echo "::error::$JOB_NAME was served by agent '${served_by:-unknown}', not this host's agent $AGENT_ID"
+  rc=1
 fi
-echo "::error::$JOB_NAME was served by agent '${served_by:-unknown}', not this host's agent $AGENT_ID"
-exit 1
+if [ "$conclusion" != "success" ]; then
+  echo "::error::$JOB_NAME conclusion=$conclusion"
+  rc=1
+fi
+exit "$rc"

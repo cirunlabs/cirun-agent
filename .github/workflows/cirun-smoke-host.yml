@@ -111,7 +111,9 @@ jobs:
 
       - name: Wait for the agent to remove the runner container
         # cirun tells the agent to delete a runner once its job is done;
-        # the agent then removes the container.
+        # the agent then removes the container. Checked even when the
+        # inner job failed: cleanup must work either way.
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           for i in $(seq 1 60); do
