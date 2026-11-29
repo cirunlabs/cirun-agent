@@ -26,6 +26,20 @@ the job, like a Linux VM.
 - meda reports the VM's reachable address as `ip` in `GET /api/v1/vms/<name>`,
   as it does for Linux VMs.
 
+## Image requirements
+
+For whoever builds the meda Windows image. Run these as SYSTEM in the image
+build or first-boot script (HKCU does not exist there):
+
+- `$ProgressPreference = 'SilentlyContinue'` (download speed).
+- OpenSSH Server: `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service sshd -StartupType Automatic`.
+- meda's public key in `$env:ProgramData\ssh\administrators_authorized_keys`, then
+  `icacls $env:ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant Administrators:F /grant SYSTEM:F`.
+- PowerShell as the SSH default shell: `New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force`.
+- OOBE off, DWORDs under `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE`:
+  `PrivacyConsentStatus=1`, `SkipMachineOOBE=1`, `ProtectYourPC=3`, `SkipUserOOBE=1`.
+- No passwords baked into the image. The provision script generates them per VM.
+
 ## What the agent does for a Windows runner
 
 1. `POST /api/v1/images/run` with `"cold": true` (Windows has no snapshot fast
@@ -40,7 +54,11 @@ the job, like a Linux VM.
      script as SYSTEM with output in `C:\cirun\provision.log`.
      A scheduled task is used because Windows OpenSSH kills every process of
      a session when the session closes.
-4. On failure it attaches the task state and the tail of
+4. Once the task has started, the job is handed off. The script may reboot
+   the VM (interactive runner mode); the agent does not contact the VM again,
+   and a reboot or SSH drop is not a failure. The VM is deleted only when
+   cirun asks for it at the end of the job, as for Linux.
+5. If any step before that fails, it attaches the task state and the tail of
    `C:\cirun\provision.log` to the error reported to cirun, then deletes the VM.
 
 ## .cirun.yml
