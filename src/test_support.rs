@@ -116,6 +116,9 @@ pub struct FakeApi {
     /// Once set, a started VM answers this many `GET /vms/<name>` and then
     /// 404s, as if it was deleted behind the agent's back.
     vanish_after: Arc<Mutex<Option<usize>>>,
+    /// `POST /images/run`: how long each takes, and (now, max) in flight.
+    run_delay: Arc<Mutex<std::time::Duration>>,
+    runs: Arc<Mutex<(usize, usize)>>,
 }
 
 impl FakeApi {
@@ -127,98 +130,127 @@ impl FakeApi {
         let log = requests.clone();
         let started: Arc<Mutex<Vec<String>>> = Arc::default();
         let vanish_after: Arc<Mutex<Option<usize>>> = Arc::default();
-        let vanish = vanish_after.clone();
+        let vanish_all = vanish_after.clone();
+        let run_delay: Arc<Mutex<std::time::Duration>> = Arc::default();
+        let runs: Arc<Mutex<(usize, usize)>> = Arc::default();
+        let (delay_all, runs_all) = (run_delay.clone(), runs.clone());
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = vec![0u8; 65536];
-                // Read headers, then the declared body length.
-                loop {
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(idx) = text.find("\r\n\r\n") {
-                        let len = text[..idx]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= idx + 4 + len {
+                let (log, started, vanish) = (log.clone(), started.clone(), vanish_all.clone());
+                let (delay, runs) = (delay_all.clone(), runs_all.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 65536];
+                    // Read headers, then the declared body length.
+                    loop {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
                             break;
                         }
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let line = text.lines().next().unwrap_or_default().to_string();
-                let body = text
-                    .split_once("\r\n\r\n")
-                    .map(|(_, b)| b.to_string())
-                    .unwrap_or_default();
-                log.lock().unwrap().push(HttpRequest {
-                    line: line.clone(),
-                    body: body.clone(),
-                });
-                let path = line.split_whitespace().nth(1).unwrap_or_default();
-                let (status, resp) = if line.starts_with("POST ") && path.ends_with("/images/run") {
-                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-                    started
-                        .lock()
-                        .unwrap()
-                        .push(v["name"].as_str().unwrap_or_default().to_string());
-                    (200, r#"{"success":true,"message":"ok"}"#.to_string())
-                } else if path.ends_with("/agent") {
-                    (
-                        200,
-                        r#"{"runners_to_provision":[],"runners_to_delete":[]}"#.to_string(),
-                    )
-                } else if line.starts_with("GET ") && path.ends_with("/images") {
-                    (200, images_json.to_string())
-                } else if line.starts_with("GET ") && path.contains("/vms/") {
-                    let name = path.rsplit('/').next().unwrap_or_default().to_string();
-                    let alive = started.lock().unwrap().contains(&name)
-                        && match vanish.lock().unwrap().as_mut() {
-                            Some(0) => false,
-                            Some(n) => {
-                                *n -= 1;
-                                true
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(idx) = text.find("\r\n\r\n") {
+                            let len = text[..idx]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= idx + 4 + len {
+                                break;
                             }
-                            None => true,
-                        };
-                    if alive {
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let line = text.lines().next().unwrap_or_default().to_string();
+                    let body = text
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.to_string())
+                        .unwrap_or_default();
+                    log.lock().unwrap().push(HttpRequest {
+                        line: line.clone(),
+                        body: body.clone(),
+                    });
+                    let path = line.split_whitespace().nth(1).unwrap_or_default();
+                    let (status, resp) = if line.starts_with("POST ")
+                        && path.ends_with("/images/run")
+                    {
+                        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        {
+                            let mut r = runs.lock().unwrap();
+                            r.0 += 1;
+                            r.1 = r.1.max(r.0);
+                        }
+                        let d = *delay.lock().unwrap();
+                        tokio::time::sleep(d).await;
+                        runs.lock().unwrap().0 -= 1;
+                        started
+                            .lock()
+                            .unwrap()
+                            .push(v["name"].as_str().unwrap_or_default().to_string());
+                        (200, r#"{"success":true,"message":"ok"}"#.to_string())
+                    } else if path.ends_with("/agent") {
                         (
                             200,
-                            format!(r#"{{"name":"{name}","state":"running","ip":"{vm_ip}"}}"#),
+                            r#"{"runners_to_provision":[],"runners_to_delete":[]}"#.to_string(),
                         )
+                    } else if line.starts_with("GET ") && path.ends_with("/images") {
+                        (200, images_json.to_string())
+                    } else if line.starts_with("GET ") && path.contains("/vms/") {
+                        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                        let alive = started.lock().unwrap().contains(&name)
+                            && match vanish.lock().unwrap().as_mut() {
+                                Some(0) => false,
+                                Some(n) => {
+                                    *n -= 1;
+                                    true
+                                }
+                                None => true,
+                            };
+                        if alive {
+                            (
+                                200,
+                                format!(r#"{{"name":"{name}","state":"running","ip":"{vm_ip}"}}"#),
+                            )
+                        } else {
+                            (
+                                404,
+                                r#"{"error":"not found","code":"VM_NOT_FOUND"}"#.to_string(),
+                            )
+                        }
+                    } else if line.starts_with("GET ") && path.ends_with("/vms") {
+                        (200, r#"{"vms":[]}"#.to_string())
                     } else {
-                        (
-                            404,
-                            r#"{"error":"not found","code":"VM_NOT_FOUND"}"#.to_string(),
-                        )
-                    }
-                } else if line.starts_with("GET ") && path.ends_with("/vms") {
-                    (200, r#"{"vms":[]}"#.to_string())
-                } else {
-                    (200, r#"{"success":true}"#.to_string())
-                };
-                let response = format!(
+                        (200, r#"{"success":true}"#.to_string())
+                    };
+                    let response = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
                     resp.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
             }
         });
         Self {
             base_url,
             requests,
             vanish_after,
+            run_delay,
+            runs,
         }
+    }
+
+    /// Make each `POST /images/run` take `d`.
+    pub fn run_delay(&self, d: std::time::Duration) {
+        *self.run_delay.lock().unwrap() = d;
+    }
+
+    /// Most `POST /images/run` requests in flight at once so far; resets.
+    pub fn take_max_concurrent_runs(&self) -> usize {
+        std::mem::take(&mut self.runs.lock().unwrap().1)
     }
 
     /// See [`FakeApi::vanish_after`].

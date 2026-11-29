@@ -41,6 +41,9 @@ pub struct MedaExecutor {
     /// What made Windows servable at the last poll (`None`: Linux only), so
     /// a change is logged once instead of every poll.
     windows_trigger: std::sync::Mutex<Option<String>>,
+    /// Windows creates take this one at a time until one has succeeded on
+    /// this host (meda can race fetching the UEFI firmware on first boots).
+    windows_first_create: tokio::sync::Mutex<bool>,
 }
 
 impl MedaExecutor {
@@ -53,6 +56,7 @@ impl MedaExecutor {
             gpu_reconciled: OnceCell::new(),
             force_windows: std::env::var("CIRUN_MEDA_WINDOWS").is_ok_and(|v| v == "1"),
             windows_trigger: std::sync::Mutex::new(None),
+            windows_first_create: tokio::sync::Mutex::new(false),
         })
     }
 
@@ -66,6 +70,7 @@ impl MedaExecutor {
             gpu_reconciled: OnceCell::new(),
             force_windows: false,
             windows_trigger: std::sync::Mutex::new(None),
+            windows_first_create: tokio::sync::Mutex::new(false),
         }
     }
 
@@ -205,6 +210,14 @@ impl Executor for MedaExecutor {
             );
         }
         let req = build_run_request(spec, devices);
+        // Held across the create while no Windows create has succeeded yet.
+        let mut first_windows = None;
+        if is_windows(Some(&spec.os)) {
+            let gate = self.windows_first_create.lock().await;
+            if !*gate {
+                first_windows = Some(gate);
+            }
+        }
         // Map admission-control 503s onto ProvisionError::HostFull so
         // the provision flow can signal "at capacity" upstream without
         // burning the runner's retry budget. Other meda errors are
@@ -222,6 +235,9 @@ impl Executor for MedaExecutor {
             }),
             Err(e) => Err(ProvisionError::transient(format!("meda run_vm: {e:?}"))),
         };
+        if let Some(mut done) = first_windows {
+            *done = result.is_ok();
+        }
         // A failed boot must not strand its GPU lease.
         if result.is_err() {
             self.gpus.release(&spec.name);
@@ -724,5 +740,53 @@ mod windows_tests {
             started.elapsed()
         );
         assert_eq!(ssh.calls().len(), 1, "one SSH probe, then stop");
+    }
+
+    /// meda can race fetching the UEFI firmware on its first Windows boots,
+    /// so Windows creates on a host go one at a time until one succeeds.
+    /// After that, and for Linux always, creates run in parallel.
+    #[tokio::test]
+    async fn first_windows_creates_are_serialised_until_one_succeeds() {
+        let api = FakeApi::start("10.99.0.10", r#"{"images":[]}"#).await;
+        api.run_delay(Duration::from_millis(300));
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+        let named = |n: &str, os: &str| {
+            let mut s = windows_spec();
+            s.name = n.into();
+            s.os = os.into();
+            s
+        };
+
+        let (a, b) = (named("cirun-l1", "linux"), named("cirun-l2", "linux"));
+        let (ra, rb) = tokio::join!(exec.spawn(&a), exec.spawn(&b));
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(
+            api.take_max_concurrent_runs(),
+            2,
+            "Linux is never serialised"
+        );
+
+        let (a, b) = (named("cirun-w1", "windows"), named("cirun-w2", "windows"));
+        let (ra, rb) = tokio::join!(exec.spawn(&a), exec.spawn(&b));
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(
+            api.take_max_concurrent_runs(),
+            1,
+            "first Windows creates one at a time"
+        );
+
+        let (a, b) = (named("cirun-w3", "windows"), named("cirun-w4", "windows"));
+        let (ra, rb) = tokio::join!(exec.spawn(&a), exec.spawn(&b));
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(
+            api.take_max_concurrent_runs(),
+            2,
+            "parallel once one succeeded"
+        );
     }
 }
