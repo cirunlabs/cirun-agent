@@ -155,3 +155,101 @@ leg. Without it, ~100 s.
   plus ~4 s for the host to see completion and check the agent ID.
   With finding 5 fixed this is ~65 s; with the toolchain download
   (finding 10) also gone, ~55 s.
+
+# Round 2: same coverage, less waiting
+
+## What changed
+
+1. **The macOS agent now serves its own inner job.** cirun gives a
+   requested runner to the first agent that polls, and has no way to
+   pin a pool to one agent (the agent sends its ID, OS and executors;
+   cirun matches on account, runner OS and executor only). So the
+   jobs are sequenced instead: the linux host stops its agent once its
+   inner job is done and its container is gone, and `inner (mac
+   docker)` `needs` a small gate job that waits for that step. The
+   macOS inner runner is then requested while the macOS agent is the
+   only one of this run still polling. Both legs now fail if another
+   agent served their job (before, the macOS leg only warned, and in
+   every run it was the linux agent).
+2. **The inner docker checks fail when docker fails.** No `| head`
+   hiding the exit code, no 30 s wait loop (the image's entrypoint
+   already waits for dockerd before the job starts). On failure the
+   step prints the socket, capabilities, iptables probe and dockerd
+   log.
+3. **New checks.** The linux agent must remove the runner container
+   within 60 s of the inner job finishing (it does, in 2-3 s). The
+   macOS agent must report docker as reachable. The serving agent and
+   the cleanup are checked even when the inner job fails.
+4. **colima on macOS** (still a full docker VM, still TCG because hosted
+   macOS runners have no Hypervisor.framework):
+   - aarch64 guest instead of an emulated x86_64 one. lima always picks
+     `accel=hvf` and `-cpu host` for a same-arch guest, so qemu is
+     called through a wrapper (`$QEMU_SYSTEM_AARCH64`, lima's override
+     for the qemu binary) that swaps them for `accel=tcg` and
+     `max,pauth-impdef=on`.
+   - No second boot: colima rebooted the VM because `docker info` as
+     the VM user failed (its ssh session predates the docker group
+     membership). A lima provision script opens the socket to VM
+     users, so the check passes.
+   - Started in the background at the start of the job, during the
+     cargo build; the runner image is pulled into the VM before the
+     agent starts.
+5. **Rust:** the runner image's preinstalled toolchain everywhere
+   except Lint (which keeps `dtolnay/rust-toolchain@stable` so new
+   stable lints show up). Saves the 6-11 s download. Trade-off: those
+   jobs test with the image's Rust, a few days behind a new stable.
+6. **The cargo cache is saved when a smoke leg fails** (it was not, so
+   every rerun after a failure compiled from scratch).
+
+Tried and dropped: caching colima's disk image (360 MB). The restore
+took 18 s, slower than colima's own download (13 s).
+
+## Docker-in-docker is broken in the runner image (product bug)
+
+With the check fixed, `inner (linux docker)` fails, as it should.
+Diagnostics from the job: the container is privileged (full bounding
+set), but no dockerd was started. The image's entrypoint switches to
+`iptables-legacy` and starts dockerd only if a legacy `nat` table write
+works; the hosted runners' kernel (7.0, aws/azure flavours) has no
+`ip_tables` module, so that probe fails, while `iptables-nft` works.
+Inside colima's VM (Ubuntu 6.8 kernel, which has the module) the same
+image starts dockerd and `inner (mac docker)` passes. Fix, in the
+runner image's entrypoint: fall back to `iptables-nft` (and start
+dockerd with it) when the legacy probe fails. Not changed here: it is
+the image, which customers run. Until it is fixed the linux smoke leg
+is red, which is the truthful result.
+
+## Results (warm caches, job run time)
+
+| Job | Before (round 1, warm) | After |
+|---|---|---|
+| Lint | 23 s | 17 s |
+| Build | 15 s | 20-30 s |
+| Test Service Installation, ubuntu | 35 s | 39-43 s |
+| Test Service Installation, macOS | 35 s | 27-48 s |
+| ci-docker, ubuntu | 29 s | 35-45 s |
+| ci-docker, macOS | 23 s | 25-41 s |
+| cirun-smoke-host, linux | 99 s | 55 s (red: image bug above) |
+| cirun-smoke-inner, linux | 34 s | 2-5 s (fails at the docker check) |
+| gate (wait for the linux agent to stop) | n/a | 58-121 s, waiting only |
+| cirun-smoke-host, macOS | 296-500 s, served nothing | 326-456 s, serves inner-mac |
+| cirun-smoke-inner, mac | 34 s (on the linux agent) | 20-28 s (on the macOS agent) |
+
+The ubuntu/macOS build and test jobs vary by 10-20 s between identical
+runs (runner hardware); they stay under a minute.
+
+## Still above 1 minute, and why
+
+- **cirun-smoke-host, macOS, 5.5-7.5 min.** Every part is emulated
+  CPU work for a VM nested in a VM without hardware virtualisation:
+  brew install of qemu 24-42 s, VM boot to docker ready 1 min 50 s to
+  2 min 40 s, image pull and unpack 60-92 s, then the agent starts the
+  runner container, which downloads and registers the GitHub runner
+  under emulation, 78-98 s before the job starts, and the job itself
+  18-27 s. The leg now also includes the time to serve its own runner,
+  which it never did before. Not done, next candidates: cache the
+  provisioned VM disk with the runner image already in it (keyed on
+  the image digest) to skip the pull and first-boot provisioning; the
+  disk includes a raw base image of the full disk size, so it needs a
+  sparse-aware archive and a measurement before adopting.
+- **The gate job** only waits for the linux leg; its time is not work.

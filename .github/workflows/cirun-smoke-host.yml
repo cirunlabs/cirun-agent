@@ -158,16 +158,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Cache colima disk image
-        # colima downloads a ~360 MB qcow2 and converts it to a raw
-        # file of the full disk size; only the qcow2 is cached.
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/Library/Caches/colima/caches
-            !~/Library/Caches/colima/caches/*.raw
-          key: colima-0.8.4-image-${{ runner.os }}-${{ runner.arch }}
-
       - name: Start colima in the background
         # Boots while the agent builds. The next steps do not need it;
         # "Wait for colima" streams its log and fails if it failed.
