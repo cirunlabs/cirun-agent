@@ -254,6 +254,10 @@ pub struct RunnerLogin {
 #[derive(Debug, Clone)]
 pub struct RunnerSpec {
     pub name: String,
+    /// Runner OS from the backend (`linux`, `macos`, `windows`). Meda boots
+    /// and provisions Windows guests differently; other executors ignore it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub os: String,
     pub provision_script: String,
     pub image: String,
     pub cpu: u32,

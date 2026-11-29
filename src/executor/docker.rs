@@ -295,6 +295,7 @@ mod tests {
 
     fn rspec(name: &str, image: &str) -> RunnerSpec {
         RunnerSpec {
+            os: "linux".into(),
             name: name.into(),
             provision_script: String::new(),
             image: image.into(),
