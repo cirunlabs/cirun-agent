@@ -1,0 +1,200 @@
+//! Test-only fakes for the meda HTTP API and the `ssh`/`scp` binaries, so a
+//! whole executor provision can run in-process and every command it would
+//! send to a VM can be asserted exactly.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// One recorded `ssh` or `scp` invocation: program name plus its argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Serialises tests that swap `PATH` for the fake `ssh`/`scp`.
+static SSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Fake `ssh` and `scp` on `PATH`. Every call is logged; `ssh` prints a PID
+/// line (what the detached exec waits for) and exits 0; `scp` keeps a copy of
+/// each uploaded file so tests can read exactly what reached the VM.
+pub struct FakeSsh {
+    dir: tempfile::TempDir,
+    old_path: String,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+const FAKE_SSH: &str = r#"#!/bin/bash
+{ echo "@@CALL ssh"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
+echo 4242
+"#;
+
+const FAKE_SCP: &str = r#"#!/bin/bash
+{ echo "@@CALL scp"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
+n=$(ls "$FAKE_SSH_DIR" | grep -c '^upload-')
+cp "${@: -2:1}" "$FAKE_SSH_DIR/upload-$n"
+"#;
+
+impl FakeSsh {
+    pub async fn install() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = SSH_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("ssh", FAKE_SSH), ("scp", FAKE_SCP)] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{old_path}", dir.path().display()));
+        std::env::set_var("FAKE_SSH_DIR", dir.path());
+        Self {
+            dir,
+            old_path,
+            _guard: guard,
+        }
+    }
+
+    /// Every `ssh`/`scp` call in order.
+    pub fn calls(&self) -> Vec<Call> {
+        let raw = std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default();
+        let mut calls: Vec<Call> = Vec::new();
+        for line in raw.lines() {
+            if let Some(p) = line.strip_prefix("@@CALL ") {
+                calls.push(Call {
+                    program: p.to_string(),
+                    args: Vec::new(),
+                });
+            } else if let Some(a) = line.strip_prefix("@@ARG ") {
+                calls.last_mut().unwrap().args.push(a.to_string());
+            }
+        }
+        calls
+    }
+
+    /// Bytes of the n-th file uploaded with `scp`.
+    pub fn upload(&self, n: usize) -> Vec<u8> {
+        std::fs::read(self.dir.path().join(format!("upload-{n}"))).unwrap()
+    }
+}
+
+impl Drop for FakeSsh {
+    fn drop(&mut self) {
+        std::env::set_var("PATH", &self.old_path);
+        std::env::remove_var("FAKE_SSH_DIR");
+    }
+}
+
+/// One HTTP request the fake meda received.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub line: String,
+    pub body: String,
+}
+
+/// Fake meda API plus the cirun `/agent` poll. A VM is unknown (404) until
+/// `POST /images/run` names it, then reports `running` with `vm_ip`.
+/// `GET /images` answers `images_json`; `/agent` answers with no work.
+pub struct FakeApi {
+    pub base_url: String,
+    requests: Arc<Mutex<Vec<HttpRequest>>>,
+}
+
+impl FakeApi {
+    pub async fn start(vm_ip: &'static str, images_json: &'static str) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
+        let log = requests.clone();
+        let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = vec![0u8; 65536];
+                // Read headers, then the declared body length.
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(idx) = text.find("\r\n\r\n") {
+                        let len = text[..idx]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= idx + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let line = text.lines().next().unwrap_or_default().to_string();
+                let body = text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                log.lock().unwrap().push(HttpRequest {
+                    line: line.clone(),
+                    body: body.clone(),
+                });
+                let path = line.split_whitespace().nth(1).unwrap_or_default();
+                let (status, resp) = if line.starts_with("POST ") && path.ends_with("/images/run") {
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    started
+                        .lock()
+                        .unwrap()
+                        .push(v["name"].as_str().unwrap_or_default().to_string());
+                    (200, r#"{"success":true,"message":"ok"}"#.to_string())
+                } else if path.ends_with("/agent") {
+                    (
+                        200,
+                        r#"{"runners_to_provision":[],"runners_to_delete":[]}"#.to_string(),
+                    )
+                } else if line.starts_with("GET ") && path.ends_with("/images") {
+                    (200, images_json.to_string())
+                } else if line.starts_with("GET ") && path.contains("/vms/") {
+                    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                    if started.lock().unwrap().contains(&name) {
+                        (
+                            200,
+                            format!(r#"{{"name":"{name}","state":"running","ip":"{vm_ip}"}}"#),
+                        )
+                    } else {
+                        (
+                            404,
+                            r#"{"error":"not found","code":"VM_NOT_FOUND"}"#.to_string(),
+                        )
+                    }
+                } else if line.starts_with("GET ") && path.ends_with("/vms") {
+                    (200, r#"{"vms":[]}"#.to_string())
+                } else {
+                    (200, r#"{"success":true}"#.to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Self { base_url, requests }
+    }
+
+    pub fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Path of meda's SSH key as the agent computes it.
+pub fn meda_key_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(format!("{home}/.meda/ssh/id_ed25519"))
+}

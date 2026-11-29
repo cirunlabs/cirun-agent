@@ -24,6 +24,11 @@ pub(super) fn map_vm_state(status: &str) -> RunnerState {
     }
 }
 
+/// Whether a runner or image OS string names Windows.
+pub(super) fn is_windows(os: Option<&str>) -> bool {
+    os.is_some_and(|o| o.eq_ignore_ascii_case("windows"))
+}
+
 pub struct MedaExecutor {
     client: Arc<crate::meda::client::MedaClient>,
     gpus: Arc<GpuAllocator>,
@@ -42,6 +47,17 @@ impl MedaExecutor {
             gpus: Arc::new(GpuAllocator::new(discover_host_gpus())),
             gpu_reconciled: OnceCell::new(),
         })
+    }
+
+    /// Build around an explicit client with no host GPUs (tests point it at
+    /// a fake meda).
+    #[cfg(test)]
+    pub(crate) fn with_client(client: crate::meda::client::MedaClient) -> Self {
+        Self {
+            client: Arc::new(client),
+            gpus: Arc::new(GpuAllocator::new(Vec::new())),
+            gpu_reconciled: OnceCell::new(),
+        }
     }
 
     /// Rebuild GPU leases from what meda reports as attached, once.
@@ -180,6 +196,17 @@ impl Executor for MedaExecutor {
             log::info!("VM '{name}' released {freed} GPU(s)");
         }
         Ok(())
+    }
+
+    async fn extra_oses(&self) -> Vec<&'static str> {
+        match self.client.list_images().await {
+            Ok(images) if images.iter().any(|i| is_windows(i.os.as_deref())) => vec!["windows"],
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                log::debug!("meda list_images failed, serving linux only: {e:?}");
+                Vec::new()
+            }
+        }
     }
 
     async fn list_owned(&self) -> Result<Vec<OwnedRunner>, ProvisionError> {
@@ -354,5 +381,104 @@ mod gpu_wiring_tests {
         let json =
             serde_json::to_string(&build_run_request(&spec(GpuRequest::None), Vec::new())).unwrap();
         assert!(!json.contains("cold"), "cold must not serialize: {json}");
+    }
+}
+
+/// Never-again guard for the Linux meda path. Runs a full provision against a
+/// fake meda and fake `ssh`/`scp`, and pins the exact meda request and every
+/// command sent to the VM. If this fails, a change altered what Linux runners
+/// receive: that is a behaviour change for every existing on-prem user, not a
+/// refactor. Update the golden values only on purpose.
+#[cfg(test)]
+mod linux_golden_tests {
+    use super::*;
+    use crate::executor::{Executor, GpuRequest, RunnerLogin};
+    use crate::test_support::{FakeApi, FakeSsh};
+
+    fn linux_spec() -> RunnerSpec {
+        RunnerSpec {
+            name: "cirun-golden-linux".into(),
+            provision_script: "#!/bin/bash\necho provision\n".into(),
+            image: "ubuntu-runner:latest".into(),
+            cpu: 4,
+            memory_gb: 8,
+            disk_gb: 50,
+            gpu: GpuRequest::None,
+            docker_privileged: false,
+            docker_mount_socket: false,
+            meda_cold_boot: false,
+            login: RunnerLogin {
+                username: "cirun".into(),
+                password: "unused".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_provision_sends_exactly_the_golden_requests_and_commands() {
+        let ssh = FakeSsh::install().await;
+        let meda = FakeApi::start("10.99.0.2", r#"{"images":[],"count":0}"#).await;
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&meda.base_url).unwrap(),
+        );
+
+        exec.provision(&linux_spec()).await.unwrap();
+
+        let run: Vec<_> = meda
+            .requests()
+            .into_iter()
+            .filter(|r| r.line.starts_with("POST "))
+            .collect();
+        assert_eq!(run.len(), 1, "{run:?}");
+        assert!(run[0].line.starts_with("POST /api/v1/images/run "));
+        assert_eq!(
+            run[0].body,
+            r#"{"image":"ubuntu-runner:latest","name":"cirun-golden-linux","memory":"8G","cpus":4,"disk":"50G"}"#
+        );
+
+        let key = crate::test_support::meda_key_path().display().to_string();
+        let opts = [
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ConnectTimeout=10",
+        ];
+        let ssh_call = |cmd: &str| -> Vec<String> {
+            let mut v = vec!["-i".to_string(), key.clone()];
+            v.extend(opts.iter().map(|s| s.to_string()));
+            v.extend([
+                "--".to_string(),
+                "cirun@10.99.0.2".to_string(),
+                cmd.to_string(),
+            ]);
+            v
+        };
+        let calls = ssh.calls();
+        assert_eq!(calls.len(), 3, "{calls:#?}");
+        assert_eq!(calls[0].program, "ssh");
+        assert_eq!(calls[0].args, ssh_call("echo SSH-OK"));
+        assert_eq!(calls[1].program, "scp");
+        let mut scp_args = calls[1].args.clone();
+        assert!(scp_args[9].starts_with(&std::env::temp_dir().display().to_string()));
+        scp_args[9] = "<local>".into();
+        let mut want_scp = vec!["-i".to_string(), key.clone()];
+        want_scp.extend(opts.iter().map(|s| s.to_string()));
+        want_scp.extend([
+            "--".to_string(),
+            "<local>".to_string(),
+            "cirun@10.99.0.2:/tmp/script_0.sh".to_string(),
+        ]);
+        assert_eq!(scp_args, want_scp);
+        assert_eq!(ssh.upload(0), b"#!/bin/bash\necho provision\n");
+        assert_eq!(calls[2].program, "ssh");
+        assert_eq!(
+            calls[2].args,
+            ssh_call(
+                "chmod +x /tmp/script_0.sh && sudo nohup bash /tmp/script_0.sh \
+                 > /tmp/script_stdout.log 2> /tmp/script_stderr.log < /dev/null & echo $!"
+            )
+        );
     }
 }

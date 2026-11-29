@@ -92,7 +92,11 @@ impl CirunClient {
     /// provision, fail (image arch mismatch, CPU bounds, etc.), and the
     /// racing failure notification would orphan-delete the agent that did
     /// accept the work.
-    fn is_runner_dispatchable(&self, r: &RunnerToProvision) -> bool {
+    fn is_runner_dispatchable(
+        &self,
+        r: &RunnerToProvision,
+        executor_oses: &crate::executor::ExecutorOses,
+    ) -> bool {
         let kind = match crate::executor::resolve_executor_kind(
             r.executor.as_deref(),
             r.extra_config.as_ref(),
@@ -109,7 +113,7 @@ impl CirunClient {
             );
             return false;
         }
-        if !crate::executor::executor_serves_os(kind, &r.os) {
+        if !crate::executor::executor_serves_os_with(kind, &r.os, executor_oses) {
             info!(
                 "Skipping runner '{}' — executor {:?} cannot serve runner.os={}",
                 r.name, kind, r.os
@@ -401,10 +405,17 @@ impl CirunClient {
         // `executors` advertises which runtimes this agent can serve, so SaaS
         // can route by capability instead of host OS. Lets a single Mac host
         // pick up both linux/docker and macos/lume jobs.
-        let request_data = json!({
+        // `executor_oses` is sent only when an executor serves more than its
+        // default OS (meda with a Windows image), so a Linux-only host sends
+        // exactly the body older backends expect.
+        let executor_oses = self.registry.executor_oses().await;
+        let mut request_data = json!({
             "agent": self.agent,
             "executors": self.registry.kind_names(),
         });
+        if !executor_oses.is_empty() {
+            request_data["executor_oses"] = json!(executor_oses);
+        }
 
         let response = self
             .create_request(reqwest::Method::GET, &url)
@@ -512,7 +523,7 @@ impl CirunClient {
                         true
                     }
                 })
-                .filter(|r| self.is_runner_dispatchable(r))
+                .filter(|r| self.is_runner_dispatchable(r, &executor_oses))
                 .filter(|r| self.capacity_ready(&r.name))
                 .cloned()
                 .collect();
@@ -771,7 +782,7 @@ mod tests {
 
         let runner = make_runner("cirun-r1", "linux", Some("docker"));
         assert!(
-            client.is_runner_dispatchable(&runner),
+            client.is_runner_dispatchable(&runner, &Default::default()),
             "Docker on macOS must serve linux runners (issue #14)"
         );
     }
@@ -787,7 +798,7 @@ mod tests {
 
         let runner = make_runner("cirun-r1", "linux", Some("lume"));
         assert!(
-            !client.is_runner_dispatchable(&runner),
+            !client.is_runner_dispatchable(&runner, &Default::default()),
             "lume cannot serve linux runners regardless of host"
         );
     }
@@ -803,9 +814,25 @@ mod tests {
 
         let runner = make_runner("cirun-r1", "linux", Some("docker"));
         assert!(
-            !client.is_runner_dispatchable(&runner),
+            !client.is_runner_dispatchable(&runner, &Default::default()),
             "agent without docker must not accept a docker-tagged runner"
         );
+    }
+
+    /// A Windows runner on meda is taken only while meda advertises Windows
+    /// (a Windows image is present); otherwise it is left for other agents.
+    #[tokio::test]
+    async fn windows_meda_runner_dispatches_only_when_meda_serves_windows() {
+        let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
+        execs.insert(ExecutorKind::Meda, Arc::new(RecordingExecutor::new()));
+        let client = test_client(Arc::new(Registry::from_executors(execs)));
+        let runner = make_runner("cirun-w1", "windows", Some("meda"));
+
+        assert!(!client.is_runner_dispatchable(&runner, &Default::default()));
+        let oses = crate::executor::ExecutorOses::from([("meda", vec!["linux", "windows"])]);
+        assert!(client.is_runner_dispatchable(&runner, &oses));
+        let linux = make_runner("cirun-l1", "linux", Some("meda"));
+        assert!(client.is_runner_dispatchable(&linux, &oses));
     }
 
     /// Minimal HTTP stub of the cirun api: answers every request with the
@@ -970,5 +997,98 @@ mod tests {
             _ => ExecutorKind::Meda,
         };
         assert_eq!(kind, expected);
+    }
+}
+
+/// What this agent sends on every `/agent` poll, end to end through a fake
+/// cirun api and a fake meda.
+#[cfg(all(test, target_os = "linux"))]
+mod poll_body_tests {
+    use super::*;
+    use crate::executor::registry::Registry;
+    use crate::executor::{Executor, ExecutorKind};
+    use crate::test_support::FakeApi;
+
+    async fn poll_body(images_json: &'static str) -> serde_json::Value {
+        let api = FakeApi::start("10.99.0.2", images_json).await;
+        let meda = crate::executor::meda::MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+        let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
+        execs.insert(ExecutorKind::Meda, Arc::new(meda));
+        let mut client = CirunClient {
+            client: Client::builder().build().unwrap(),
+            base_url: api.base_url.clone(),
+            api_token: "tok".to_string(),
+            agent: AgentInfo {
+                id: "agent-x".into(),
+                hostname: "h".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                version: "0.0.0-test".into(),
+                cpu_cores: 1,
+                memory_gb: 1,
+                disk_gb: 1,
+            },
+            retry_tracker: std::sync::Mutex::new(HashMap::new()),
+            max_runners: None,
+            runner_executors: std::sync::Mutex::new(HashMap::new()),
+            in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            capacity_waits: Default::default(),
+            registry: Arc::new(Registry::from_executors(execs)),
+        };
+        let mut set = JoinSet::new();
+        let mut in_flight = std::collections::HashSet::new();
+        client
+            .manage_runner_lifecycle(&mut set, &mut in_flight)
+            .await
+            .unwrap();
+        let req = api
+            .requests()
+            .into_iter()
+            .find(|r| r.line.contains("/agent "))
+            .expect("agent poll");
+        serde_json::from_str(&req.body).unwrap()
+    }
+
+    /// Never-again guard: a Linux-only meda host sends exactly today's body.
+    #[tokio::test]
+    async fn linux_only_meda_host_sends_the_unchanged_poll_body() {
+        let body = poll_body(r#"{"images":[],"count":0}"#).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "agent": {
+                    "id": "agent-x", "hostname": "h", "os": "linux", "arch": "x86_64",
+                    "version": "0.0.0-test", "cpu_cores": 1, "memory_gb": 1, "disk_gb": 1
+                },
+                "executors": ["meda"]
+            })
+        );
+    }
+
+    /// A meda host holding an image marked `os: windows` advertises that
+    /// meda also serves Windows. Linux images (meda marks them `ubuntu`)
+    /// and images with no `os` change nothing.
+    #[tokio::test]
+    async fn meda_host_with_a_windows_image_advertises_windows() {
+        let body = poll_body(
+            r#"{"images":[{"name":"ubuntu","tag":"jammy","os":"ubuntu"},{"name":"win2022-runner","tag":"latest","os":"windows"}],"count":2}"#,
+        )
+        .await;
+        assert_eq!(body["executors"], serde_json::json!(["meda"]));
+        assert_eq!(
+            body["executor_oses"],
+            serde_json::json!({"meda": ["linux", "windows"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn meda_host_without_windows_images_sends_no_executor_oses() {
+        let body = poll_body(
+            r#"{"images":[{"name":"ubuntu","tag":"jammy","os":"ubuntu"},{"name":"legacy","tag":"latest"}],"count":2}"#,
+        )
+        .await;
+        assert!(body.get("executor_oses").is_none(), "{body}");
     }
 }

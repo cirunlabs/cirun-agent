@@ -49,6 +49,21 @@ pub struct VmInfo {
     pub devices: Vec<String>,
 }
 
+/// One entry of meda's `GET /images`. Only the fields the agent reads.
+#[derive(Debug, Deserialize)]
+pub struct ImageSummary {
+    /// Guest OS family the image boots (`windows` for Windows guests).
+    /// Absent on meda builds without Windows guest support.
+    #[serde(default)]
+    pub os: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImageListResponse {
+    #[serde(default)]
+    pub images: Vec<ImageSummary>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VmListResponse {
     pub vms: Vec<VmInfo>,

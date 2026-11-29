@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::meda::errors::MedaError;
 use crate::meda::models::{
-    VmCreateRequest, VmDetailResponse, VmInfo, VmListResponse, VmRunRequest,
+    ImageListResponse, ImageSummary, VmCreateRequest, VmDetailResponse, VmInfo, VmListResponse,
+    VmRunRequest,
 };
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:7777/api/v1";
@@ -245,6 +246,23 @@ impl MedaClient {
 
         let vm_list = response.json::<VmListResponse>().await?;
         Ok(vm_list.vms)
+    }
+
+    /// List the images meda holds locally.
+    pub async fn list_images(&self) -> Result<Vec<ImageSummary>, MedaError> {
+        let url = format!("{}/images", self.base_url);
+        let response = self.client.get(&url).send().await?;
+        if !response.status().is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(MedaError::ApiError(format!(
+                "Failed to list images: {}",
+                error_text
+            )));
+        }
+        Ok(response.json::<ImageListResponse>().await?.images)
     }
 
     /// Get details of a specific VM
