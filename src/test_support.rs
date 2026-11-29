@@ -26,6 +26,11 @@ pub struct FakeSsh {
 
 const FAKE_SSH: &str = r#"#!/bin/bash
 { echo "@@CALL ssh"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
+# After `offline_after` ssh calls the VM is unreachable (rebooting).
+if [ -e "$FAKE_SSH_DIR/offline_after" ] && \
+   [ "$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")" -gt "$(cat "$FAKE_SSH_DIR/offline_after")" ]; then
+  echo "Connection reset" >&2; exit 255
+fi
 echo 4242
 echo CIRUN-TASK-STARTED
 "#;
@@ -54,6 +59,11 @@ impl FakeSsh {
             old_path,
             _guard: guard,
         }
+    }
+
+    /// Every `ssh` call after the first `n` fails like an unreachable host.
+    pub fn offline_after(&self, n: usize) {
+        std::fs::write(self.dir.path().join("offline_after"), n.to_string()).unwrap();
     }
 
     /// Every `ssh`/`scp` call in order.

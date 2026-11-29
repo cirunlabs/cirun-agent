@@ -637,4 +637,38 @@ mod windows_tests {
             assert!(start.contains(needle), "missing {needle:?} in:\n{start}");
         }
     }
+
+    /// The provision script may reboot the VM (interactive runner mode) right
+    /// after the task starts. Once started, the job is handed off: the agent
+    /// must not probe the VM again, fail the provision or delete the VM. The
+    /// VM goes away only through the normal end-of-job delete.
+    #[tokio::test]
+    async fn vm_unreachable_after_task_start_is_not_a_failure() {
+        let ssh = FakeSsh::install().await;
+        let api = FakeApi::start("10.99.0.7", r#"{"images":[]}"#).await;
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+
+        // SSH probe, mkdir, task start succeed; the VM then reboots.
+        ssh.offline_after(3);
+        exec.provision(&windows_spec()).await.unwrap();
+        // Any later poll-side check of the runner must still see it alive.
+        assert_eq!(
+            exec.inspect("cirun-win-1").await.unwrap(),
+            RunnerState::Healthy
+        );
+
+        assert_eq!(
+            ssh.calls().len(),
+            4,
+            "no SSH after the task started: {:#?}",
+            ssh.calls()
+        );
+        assert!(
+            !api.requests().iter().any(|r| r.line.starts_with("DELETE ")),
+            "VM must not be deleted: {:?}",
+            api.requests()
+        );
+    }
 }
