@@ -201,7 +201,7 @@ impl Executor for MedaExecutor {
 
     async fn extra_oses(&self) -> Vec<&'static str> {
         match self.client.list_images().await {
-            Ok(images) if images.iter().any(|i| is_windows(i.os.as_deref())) => vec!["windows"],
+            Ok(images) if images.iter().any(|i| i.is_windows()) => vec!["windows"],
             Ok(_) => Vec::new(),
             Err(e) => {
                 log::debug!("meda list_images failed, serving linux only: {e:?}");

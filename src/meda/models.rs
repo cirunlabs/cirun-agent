@@ -52,10 +52,33 @@ pub struct VmInfo {
 /// One entry of meda's `GET /images`. Only the fields the agent reads.
 #[derive(Debug, Deserialize)]
 pub struct ImageSummary {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tag: Option<String>,
     /// Guest OS family the image boots (`windows` for Windows guests).
     /// Absent on meda builds without Windows guest support.
     #[serde(default)]
     pub os: Option<String>,
+}
+
+impl ImageSummary {
+    /// Whether this image boots Windows: `os` says so, or, for meda builds
+    /// that do not report `os`, the name contains "windows".
+    pub fn is_windows(&self) -> bool {
+        match &self.os {
+            Some(os) => os.eq_ignore_ascii_case("windows"),
+            None => self.name.to_ascii_lowercase().contains("windows"),
+        }
+    }
+
+    /// `name:tag`, for logs.
+    pub fn reference(&self) -> String {
+        match &self.tag {
+            Some(t) if !t.is_empty() => format!("{}:{t}", self.name),
+            _ => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
