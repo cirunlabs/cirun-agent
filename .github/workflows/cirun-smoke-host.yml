@@ -6,6 +6,11 @@ name: cirun-smoke-host
 # OS — the macOS leg is the end-to-end witness for issue #14:
 # pre-fix the agent silently dropped `runner.os=linux` dispatches,
 # so the inner-mac job would stay queued and time out.
+#
+# Each leg checks that its own agent served its inner job. The linux
+# agent comes up first and would take both runners, so it is stopped
+# once its job is done and its container removed; only then is the
+# inner-mac runner requested (see agent-handover in the inner workflow).
 
 on:
   push:
@@ -36,8 +41,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Rust toolchain (preinstalled on the runner image)
+        run: rustc -V && cargo -V
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -101,6 +106,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: .github/scripts/wait-for-inner-job.sh "inner (linux docker)"
 
+      - name: Wait for the agent to remove the runner container
+        # cirun tells the agent to delete a runner once its job is done;
+        # the agent then removes the container.
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            left=$(docker ps -aq --filter label=cirun.runner=true)
+            if [ -z "$left" ]; then
+              echo "runner containers removed after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker ps -a --filter label=cirun.runner=true
+          echo "::error::runner container still present 60s after the inner job finished"
+          exit 1
+
+      - name: Stop cirun-agent
+        # The inner workflow requests the macOS leg's runner only after
+        # this step, so that the macOS agent, not this one, serves it.
+        # The step name is what wait-for-agent-handover.sh looks for.
+        if: always()
+        run: sudo systemctl stop cirun-agent || true
+
       - name: Capture cirun-agent journal
         if: always()
         run: |
@@ -124,58 +153,47 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Cache colima disk image
+        # colima downloads a ~360 MB qcow2 and converts it to a raw
+        # file of the full disk size; only the qcow2 is cached.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/colima/caches
+            !~/Library/Caches/colima/caches/*.raw
+          key: colima-0.8.4-image-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Start colima in the background
+        # Boots while the agent builds. The next steps do not need it;
+        # "Wait for colima" streams its log and fails if it failed.
+        run: |
+          nohup .github/scripts/start-colima.sh "$RUNNER_TEMP/colima.status" \
+            > "$RUNNER_TEMP/colima.log" 2>&1 &
+
+      - name: Rust toolchain (preinstalled on the runner image)
+        run: rustc -V && cargo -V
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
 
-      - name: Install colima + docker (cross-arch TCG)
-        # Hosted macos-latest (arm64) does not expose Hypervisor.framework
-        # to the runner VM, so qemu cannot use hvf, and brew's lima 2.x
-        # panics in its qemu driver there. lima 1.2.3 + colima 0.8.4 from
-        # the release tarballs (SHA256-checked) with an x86_64 guest
-        # boots under TCG software emulation: slow (~4 min), but it works.
-        run: |
-          set -eux
-          brew install qemu docker
-          arch=$(uname -m)
-          case "$arch" in
-            arm64)
-              LIMA_TAR=lima-1.2.3-Darwin-arm64.tar.gz
-              LIMA_SHA=88751b3abc92bc6fefe9686a34d49ac5be32841a1e2d2b9b3fe7e1f87b9dbb46
-              LIMA_GUEST_TAR=lima-additional-guestagents-1.2.3-Darwin-arm64.tar.gz
-              LIMA_GUEST_SHA=68268ca88e4f757795aa97f75cdfd1c76d892aabbaed2859ac62c661c02ef6c7
-              COLIMA_BIN=colima-Darwin-arm64
-              COLIMA_SHA=30668c5a7d6ebff5886704fbc1f0da28d62620abd35270d02a4025d7a530f5c6
-              ;;
-            x86_64)
-              LIMA_TAR=lima-1.2.3-Darwin-x86_64.tar.gz
-              LIMA_SHA=ec998cc0e1ce5c49232843c019b16165ada60034cea06a4d39442c156d431d7d
-              LIMA_GUEST_TAR=lima-additional-guestagents-1.2.3-Darwin-x86_64.tar.gz
-              LIMA_GUEST_SHA=8d0f07ab70ddafd61f6d27483f3aebd0751039ea1b1c7035170150be377fef8f
-              COLIMA_BIN=colima-Darwin-x86_64
-              COLIMA_SHA=ad978c385fd957b568aeca7775110643ab6e3899e393b2df6540f971aad2963e
-              ;;
-          esac
-          tmp=$(mktemp -d); cd "$tmp"
-          curl -fsSLO "https://github.com/lima-vm/lima/releases/download/v1.2.3/$LIMA_TAR"
-          echo "$LIMA_SHA  $LIMA_TAR" | shasum -a 256 -c -
-          sudo tar -C /usr/local -xzf "$LIMA_TAR"
-          curl -fsSLO "https://github.com/lima-vm/lima/releases/download/v1.2.3/$LIMA_GUEST_TAR"
-          echo "$LIMA_GUEST_SHA  $LIMA_GUEST_TAR" | shasum -a 256 -c -
-          sudo tar -C /usr/local -xzf "$LIMA_GUEST_TAR"
-          curl -fsSLO "https://github.com/abiosoft/colima/releases/download/v0.8.4/$COLIMA_BIN"
-          echo "$COLIMA_SHA  $COLIMA_BIN" | shasum -a 256 -c -
-          sudo install -m 0755 "$COLIMA_BIN" /usr/local/bin/colima
-          colima start --vm-type=qemu --arch=x86_64 --cpu 2 --memory 4 --runtime docker
-          docker version
-          docker info | head -10
-
       - name: Build cirun-agent (release)
         run: cargo build --release --locked
+
+      - name: Wait for colima
+        run: |
+          set -euo pipefail
+          tail -n +1 -f "$RUNNER_TEMP/colima.log" &
+          tail_pid=$!
+          while [ ! -s "$RUNNER_TEMP/colima.status" ]; do sleep 1; done
+          sleep 1
+          kill "$tail_pid" 2>/dev/null || true
+          rc=$(cat "$RUNNER_TEMP/colima.status")
+          if [ "$rc" != 0 ]; then
+            echo "::error::colima start failed (exit $rc)"
+            exit 1
+          fi
 
       - name: Install cirun-agent as launchd service (from this branch)
         env:
@@ -191,26 +209,29 @@ jobs:
             sleep 1
           done
           launchctl list io.cirun.agent
-          # Tail the log file the plist sends StandardOutPath to.
-          sleep 5
-          tail -40 ~/Library/Logs/cirun-agent.log || true
           # env_logger writes to stderr, i.e. the error log.
-          for i in $(seq 1 30); do
-            AGENT_ID=$(grep -o -m1 'Agent ID: [0-9a-f-]*' ~/Library/Logs/cirun-agent.error.log 2>/dev/null | cut -d' ' -f3 || true)
+          LOG=~/Library/Logs/cirun-agent.error.log
+          for i in $(seq 1 60); do
+            AGENT_ID=$(grep -o -m1 'Agent ID: [0-9a-f-]*' "$LOG" 2>/dev/null | cut -d' ' -f3 || true)
             [ -n "$AGENT_ID" ] && break
             sleep 0.5
           done
           test -n "$AGENT_ID"
           echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
+          # The executor probe runs right after the ID is logged.
+          for i in $(seq 1 30); do
+            grep -qE 'docker daemon (reachable|not available)' "$LOG" && break
+            sleep 0.5
+          done
+          cat "$LOG"
+          grep -q 'docker daemon reachable' "$LOG"
 
       - name: Wait for inner (mac docker) to complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # cirun gives the runner to whichever agent polls first, and the
-          # linux leg's agent is up minutes earlier, so this job has so far
-          # always been served by it. Report that instead of failing until
-          # a pool can be pinned to one agent.
-          AGENT_MISMATCH: warn
+          # inner-mac's runner is requested only after the linux agent
+          # has stopped; the pickup budget starts then.
+          AFTER_JOB: wait for the linux agent to stop
         run: .github/scripts/wait-for-inner-job.sh "inner (mac docker)"
 
       - name: Capture cirun-agent log
@@ -219,6 +240,8 @@ jobs:
           mkdir -p agent-logs
           cp ~/Library/Logs/cirun-agent.log agent-logs/cirun-agent-mac.log 2>/dev/null || true
           cp ~/Library/Logs/cirun-agent.error.log agent-logs/cirun-agent-mac.error.log 2>/dev/null || true
+          cp "$RUNNER_TEMP/colima.log" agent-logs/colima-start.log 2>/dev/null || true
+          cp ~/.colima/_lima/colima/serial*.log ~/.colima/_lima/colima/ha.stderr.log agent-logs/ 2>/dev/null || true
           # env_logger writes to stderr, so the agent's log lines land in
           # the error log; stdout only carries the startup banner.
           echo "--- last 40 lines (full log in the uploaded artifact) ---"
