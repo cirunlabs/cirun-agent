@@ -129,7 +129,30 @@ pub fn cleanup_log_files(
 }
 
 #[allow(dead_code)]
+/// `CIRUN_MEDA_BIN`: an explicit meda binary to run. Unset or empty: `None`,
+/// the agent searches the usual paths and installs meda if none is found.
+/// Set: that binary is used as is and nothing is installed; a missing file
+/// is an error rather than a reason to install over it.
+fn explicit_meda_binary(value: Option<String>) -> Result<Option<PathBuf>, String> {
+    match value.filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => {
+            let p = PathBuf::from(&v);
+            if p.is_file() {
+                Ok(Some(p))
+            } else {
+                Err(format!("CIRUN_MEDA_BIN={v} is not a file"))
+            }
+        }
+    }
+}
+
 fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(meda_binary) = explicit_meda_binary(std::env::var("CIRUN_MEDA_BIN").ok())? {
+        info!("Using meda from CIRUN_MEDA_BIN: {:?}", meda_binary);
+        return start_meda_serve(&meda_binary);
+    }
+
     let install_dir = PathBuf::from(format!("{}/.meda", std::env::var("HOME")?));
     let meda_bin_path = install_dir.join("meda");
 
@@ -245,7 +268,11 @@ fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Se
 
     // Use the found meda binary path
     let meda_binary = found_meda.ok_or("Meda binary not found")?;
+    start_meda_serve(&meda_binary)
+}
 
+/// Start `meda serve --port 7777` from `meda_binary` unless one is running.
+fn start_meda_serve(meda_binary: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Check if meda serve is already running
     if is_meda_running() {
         info!("Meda server is already running");
@@ -273,7 +300,7 @@ fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Se
             fs::File::create("/dev/null").expect("Failed to open /dev/null")
         });
 
-        let child = Command::new(&meda_binary)
+        let child = Command::new(meda_binary)
             .arg("serve")
             .arg("--port")
             .arg("7777")
@@ -307,4 +334,31 @@ fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Se
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod explicit_bin_tests {
+    use super::*;
+
+    #[test]
+    fn unset_means_search_and_install_as_before() {
+        assert_eq!(explicit_meda_binary(None).unwrap(), None);
+        assert_eq!(explicit_meda_binary(Some(String::new())).unwrap(), None);
+    }
+
+    #[test]
+    fn existing_binary_is_used_as_is() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let p = f.path().display().to_string();
+        assert_eq!(
+            explicit_meda_binary(Some(p.clone())).unwrap(),
+            Some(PathBuf::from(p))
+        );
+    }
+
+    #[test]
+    fn missing_binary_is_an_error_not_an_install() {
+        let err = explicit_meda_binary(Some("/nonexistent/meda".into())).unwrap_err();
+        assert!(err.contains("CIRUN_MEDA_BIN"), "{err}");
+    }
 }
