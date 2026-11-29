@@ -89,3 +89,41 @@ jobs:
 
 `instance_type` is `<cpus>vcpu-<memory>gb-<disk>gb`. `machine_image` is the
 meda image name as passed to `meda run`.
+
+## Box dev rollout
+
+Build on the host from the branch:
+
+```bash
+git clone --branch feat/windows-meda-guests https://github.com/cirunlabs/cirun-agent
+cd cirun-agent && cargo build --release --locked
+install -m 0755 target/release/cirun-agent /usr/local/bin/cirun-agent
+```
+
+`/etc/cirun-agent/dev.env` (mode 0600, root):
+
+```bash
+CIRUN_API_URL=https://<dev-backend-host>/api/v1
+CIRUN_API_TOKEN=<dev agent token>
+CIRUN_MEDA_WINDOWS=1
+CIRUN_MEDA_BIN=/var/lib/meda-windows-src/target/release/meda
+HOME=/root
+```
+
+`HOME` must be the home whose `.meda/ssh/id_ed25519` the agent and meda use.
+Systemd drop-in `/etc/systemd/system/cirun-agent.service.d/windows-dev.conf`
+(keeps the token out of the process arguments; keep any other flags the
+existing unit passes, such as `--executors`):
+
+```ini
+[Service]
+EnvironmentFile=/etc/cirun-agent/dev.env
+ExecStart=
+ExecStart=/usr/local/bin/cirun-agent --verbose
+```
+
+The agent starts `meda serve --port 7777` from `CIRUN_MEDA_BIN` only when no
+`meda serve` process is running, so stop any older `meda serve` first. Then
+`systemctl daemon-reload && systemctl restart cirun-agent` and watch
+`journalctl -u cirun-agent -f` for `meda serves windows: yes (CIRUN_MEDA_WINDOWS=1)`
+and the `windows provision:` lines.
