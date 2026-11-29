@@ -55,7 +55,9 @@ build or first-boot script (HKCU does not exist there):
 3. Over SSH as `cirun`, every command sent as
    `powershell -NoProfile -NonInteractive -EncodedCommand <base64>`:
    - creates `C:\cirun`,
-   - copies the script with scp to `C:\cirun\provision.ps1` (UTF-8 with BOM),
+   - writes the script to `C:\cirun\provision.ps1` (UTF-8 with BOM) in
+     base64 chunks, one SSH command each, every command under cmd.exe's
+     8191-character limit (no scp, so the scp protocol does not matter),
    - registers and starts the scheduled task `cirun-provision`, running the
      script as SYSTEM with output in `C:\cirun\provision.log`.
      A scheduled task is used because Windows OpenSSH kills every process of

@@ -6,8 +6,9 @@
 //!
 //!   1. wait for SSH (a cold Windows boot plus first-boot setup takes minutes),
 //!   2. create `C:\cirun`,
-//!   3. scp the provision script to `C:\cirun\provision.ps1` (UTF-8 with BOM,
-//!      so Windows PowerShell 5.1 does not read it as ANSI),
+//!   3. write the provision script to `C:\cirun\provision.ps1` (UTF-8 with
+//!      BOM, so Windows PowerShell 5.1 does not read it as ANSI) in base64
+//!      chunks, one SSH command each, each under cmd.exe's 8191-char limit,
 //!   4. register and start a one-shot scheduled task that runs the script as
 //!      SYSTEM, logging to `C:\cirun\provision.log`.
 //!
@@ -22,10 +23,13 @@
 use std::time::Duration;
 
 use crate::provision_push::{wait_for_ssh, PushFailure};
-use crate::ssh::{copy_file, exec, SshTarget};
+use crate::ssh::{exec, SshTarget};
 
-/// Where the script lands on the VM, as scp (forward slashes) sees it.
-const REMOTE_SCRIPT_SCP: &str = "C:/cirun/provision.ps1";
+/// Script bytes carried per SSH command. Each write command must stay under
+/// cmd.exe's 8191-character command-line limit (cmd.exe is the default SSH
+/// shell on Server Core): 2100 bytes is 2800 base64 chars, about 7.9k once
+/// wrapped in UTF-16 `-EncodedCommand`.
+const CHUNK_BYTES: usize = 2100;
 const TASK_NAME: &str = "cirun-provision";
 /// Printed by the start command once the task is running.
 const STARTED_MARKER: &str = "CIRUN-TASK-STARTED";
@@ -46,13 +50,6 @@ pub struct WindowsPushContext<'a> {
 /// Run the Windows post-spawn lifecycle. On failure the diagnostics bag
 /// carries a VM-side snapshot (task state and the provision log tail).
 pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFailure> {
-    use std::io::Write;
-
-    let mut tmp =
-        tempfile::NamedTempFile::new().map_err(|e| failure(format!("tempfile: {e}"), ctx, None))?;
-    tmp.write_all(&script_bytes(ctx.script))
-        .map_err(|e| failure(format!("write tempfile: {e}"), ctx, None))?;
-
     log::info!(
         "windows provision: vm={} ip={} waiting for SSH (up to {} attempts, {}s apart)",
         ctx.vm_name,
@@ -73,9 +70,18 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
     .await
     .map_err(|e| failure(format!("create C:\\cirun: {e}"), ctx, None))?;
 
-    copy_file(&ctx.target, tmp.path(), REMOTE_SCRIPT_SCP)
+    // The script travels inside SSH commands rather than scp, so neither the
+    // scp protocol (legacy or SFTP) nor Windows path handling is involved.
+    let bytes = script_bytes(ctx.script);
+    for (i, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
+        exec(
+            &ctx.target,
+            &encoded_command(&write_chunk_ps(chunk, i == 0)),
+            Duration::from_secs(60),
+        )
         .await
-        .map_err(|e| failure(format!("scp: {e}"), ctx, None))?;
+        .map_err(|e| failure(format!("write script chunk {i}: {e}"), ctx, None))?;
+    }
     log::info!(
         "windows provision: vm={} script copied to C:\\cirun\\provision.ps1 ({} bytes)",
         ctx.vm_name,
@@ -106,6 +112,19 @@ fn script_bytes(script: &str) -> Vec<u8> {
     let mut b = vec![0xEF, 0xBB, 0xBF];
     b.extend_from_slice(script.as_bytes());
     b
+}
+
+/// Write (first chunk) or append one chunk of the script file. Access must
+/// be `Write`: .NET rejects `Append` with the default read-write access.
+fn write_chunk_ps(chunk: &[u8], first: bool) -> String {
+    let mode = if first { "Create" } else { "Append" };
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+$b = [Convert]::FromBase64String('{}'); \
+$f = [IO.File]::Open('C:\\cirun\\provision.ps1', '{mode}', 'Write'); \
+$f.Write($b, 0, $b.Length); $f.Close()",
+        base64(chunk)
+    )
 }
 
 const PREPARE_PS: &str = "$ErrorActionPreference = 'Stop'; \
