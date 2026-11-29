@@ -67,10 +67,24 @@ brew_prefix=$(brew --prefix)
 wrap="$RUNNER_TEMP/qemu-tcg"
 mkdir -p "$wrap/bin"
 ln -sfn "$brew_prefix/share" "$wrap/share"
+# `-cpu host` (lima's choice for a same-arch guest) needs hvf as well;
+# under TCG, `max` with QEMU's own pointer-auth algorithm is faster than
+# with the architected one (QEMU docs, "pauth-impdef"). colima's
+# --cpu-type does not reach lima 1.2.3 (it ignores the field), so the
+# wrapper swaps it too.
+cpu_max=max
+[ "$GUEST_ARCH" = aarch64 ] && cpu_max='max,pauth-impdef=on'
 cat > "$wrap/bin/qemu-system-$GUEST_ARCH" <<EOF
 #!/bin/bash
 args=()
-for a in "\$@"; do args+=("\${a//accel=hvf/accel=tcg}"); done
+prev=
+for a in "\$@"; do
+  if [ "\$prev" = -cpu ] && [ "\$a" = host ]; then
+    a=$cpu_max
+  fi
+  args+=("\${a//accel=hvf/accel=tcg}")
+  prev=\$a
+done
 exec "$brew_prefix/bin/qemu-system-$GUEST_ARCH" "\${args[@]}"
 EOF
 chmod +x "$wrap/bin/qemu-system-$GUEST_ARCH"
@@ -90,14 +104,8 @@ provision:
       if [ -S /run/docker.sock ]; then chmod 0666 /run/docker.sock; fi
 EOF
 
-# `host` (lima's default for a same-arch guest) needs hvf. Under TCG,
-# `max` with QEMU's own pointer-auth algorithm is faster than `max` with
-# the architected one (QEMU docs, "pauth-impdef").
-cpu_type=max
-[ "$GUEST_ARCH" = aarch64 ] && cpu_type='max,pauth-impdef=on'
-
 echo "$(ts) starting colima ($GUEST_ARCH guest, TCG)"
-colima start --vm-type=qemu --arch="$GUEST_ARCH" --cpu-type "$cpu_type" \
+colima start --vm-type=qemu --arch="$GUEST_ARCH" \
   --cpu 2 --memory 4 --runtime docker
 echo "$(ts) colima ready"
 docker version

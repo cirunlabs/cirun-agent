@@ -58,14 +58,18 @@ jobs:
           ls -l /var/run/docker.sock /var/run/dockerd.pid 2>&1 || true
           echo "--- capabilities ---"
           grep -E '^Cap(Eff|Bnd)' /proc/self/status || true
-          echo "--- iptables nat write (the entrypoint's privilege probe) ---"
+          echo "--- iptables nat write as root (the entrypoint's privilege probe) ---"
           update-alternatives --display iptables 2>&1 | head -3 || true
-          if iptables -t nat -N __ci_probe 2>&1; then
-            iptables -t nat -X __ci_probe || true
-            echo "iptables nat write: ok"
-          fi
+          for ipt in iptables-legacy iptables-nft; do
+            if sudo -n "$ipt" -t nat -N __ci_probe 2>&1; then
+              sudo -n "$ipt" -t nat -X __ci_probe || true
+              echo "$ipt nat write: ok"
+            else
+              echo "$ipt nat write: failed"
+            fi
+          done
           echo "--- /var/log/dockerd.log ---"
-          tail -n 40 /var/log/dockerd.log 2>&1 || true
+          sudo -n tail -n 40 /var/log/dockerd.log 2>&1 || true
           exit 1
 
       - name: docker hello-world
