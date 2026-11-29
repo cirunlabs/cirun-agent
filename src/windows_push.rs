@@ -5,11 +5,10 @@
 //! no bash). Steps:
 //!
 //!   1. wait for SSH (a cold Windows boot plus first-boot setup takes minutes),
-//!   2. create `C:\cirun`,
-//!   3. write the provision script to `C:\cirun\provision.ps1` (UTF-8 with
-//!      BOM, so Windows PowerShell 5.1 does not read it as ANSI) in base64
-//!      chunks, one SSH command each, each under cmd.exe's 8191-char limit,
-//!   4. register and start a one-shot scheduled task that runs the script as
+//!   2. in one SSH session: create `C:\cirun`, write the provision script
+//!      streamed as base64 on stdin to `C:\cirun\provision.ps1` (UTF-8 with
+//!      BOM, so Windows PowerShell 5.1 does not read it as ANSI), then
+//!   3. register and start a one-shot scheduled task that runs the script as
 //!      SYSTEM, logging to `C:\cirun\provision.log`.
 //!
 //! A scheduled task, not `Start-Process`: Win32-OpenSSH puts every process
@@ -23,13 +22,8 @@
 use std::time::Duration;
 
 use crate::provision_push::{wait_for_ssh, PushFailure};
-use crate::ssh::{exec, SshTarget};
+use crate::ssh::{exec_with_input, SshTarget};
 
-/// Script bytes carried per SSH command. Each write command must stay under
-/// cmd.exe's 8191-character command-line limit (cmd.exe is the default SSH
-/// shell on Server Core): 2100 bytes is 2800 base64 chars, about 7.9k once
-/// wrapped in UTF-16 `-EncodedCommand`.
-const CHUNK_BYTES: usize = 2100;
 const TASK_NAME: &str = "cirun-provision";
 /// Printed by the start command once the task is running.
 const STARTED_MARKER: &str = "CIRUN-TASK-STARTED";
@@ -62,40 +56,24 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
         .map_err(|e| failure(format!("SSH not reachable: {e}"), ctx, None))?;
     log::info!("windows provision: vm={} SSH ready", ctx.vm_name);
 
-    exec(
-        &ctx.target,
-        &encoded_command(PREPARE_PS),
-        Duration::from_secs(60),
-    )
-    .await
-    .map_err(|e| failure(format!("create C:\\cirun: {e}"), ctx, None))?;
-
-    // The script travels inside SSH commands rather than scp, so neither the
-    // scp protocol (legacy or SFTP) nor Windows path handling is involved.
+    // One session: the script goes as base64 on stdin (ASCII, so no console
+    // encoding can alter it), the remote side decodes it to the file byte for
+    // byte, then registers and starts the task. No scp involved.
     let bytes = script_bytes(ctx.script);
-    for (i, chunk) in bytes.chunks(CHUNK_BYTES).enumerate() {
-        exec(
-            &ctx.target,
-            &encoded_command(&write_chunk_ps(chunk, i == 0)),
-            Duration::from_secs(60),
-        )
-        .await
-        .map_err(|e| failure(format!("write script chunk {i}: {e}"), ctx, None))?;
-    }
-    log::info!(
-        "windows provision: vm={} script copied to C:\\cirun\\provision.ps1 ({} bytes)",
-        ctx.vm_name,
-        ctx.script.len()
-    );
-
-    let started = exec(
+    let started = exec_with_input(
         &ctx.target,
-        &encoded_command(&start_task_ps()),
-        Duration::from_secs(120),
+        &encoded_command(&write_and_start_ps()),
+        base64(&bytes).into_bytes(),
+        Duration::from_secs(180),
     )
     .await;
     match started {
         Ok(out) if out.contains(STARTED_MARKER) => {
+            log::info!(
+                "windows provision: vm={} script written to C:\\cirun\\provision.ps1 ({} bytes)",
+                ctx.vm_name,
+                bytes.len()
+            );
             log::info!(
                 "windows provision: vm={} task {TASK_NAME} started as SYSTEM, log C:\\cirun\\provision.log",
                 ctx.vm_name
@@ -114,21 +92,18 @@ fn script_bytes(script: &str) -> Vec<u8> {
     b
 }
 
-/// Write (first chunk) or append one chunk of the script file. Access must
-/// be `Write`: .NET rejects `Append` with the default read-write access.
-fn write_chunk_ps(chunk: &[u8], first: bool) -> String {
-    let mode = if first { "Create" } else { "Append" };
+/// Create `C:\cirun`, write stdin's base64 to `C:\cirun\provision.ps1`,
+/// then register and start the task.
+fn write_and_start_ps() -> String {
     format!(
         "$ErrorActionPreference = 'Stop'; \
-$b = [Convert]::FromBase64String('{}'); \
-$f = [IO.File]::Open('C:\\cirun\\provision.ps1', '{mode}', 'Write'); \
-$f.Write($b, 0, $b.Length); $f.Close()",
-        base64(chunk)
+New-Item -ItemType Directory -Force -Path 'C:\\cirun' | Out-Null; \
+$b = [Convert]::FromBase64String(([Console]::In.ReadToEnd() -replace '\\s', '')); \
+[IO.File]::WriteAllBytes('C:\\cirun\\provision.ps1', $b); \
+{}",
+        start_task_ps()
     )
 }
-
-const PREPARE_PS: &str = "$ErrorActionPreference = 'Stop'; \
-New-Item -ItemType Directory -Force -Path 'C:\\cirun' | Out-Null";
 
 fn start_task_ps() -> String {
     format!(
@@ -208,9 +183,10 @@ fn failure(message: String, ctx: &WindowsPushContext<'_>, vm_diag: Option<String
 
 /// Failure after the script is on the VM: grab a post-mortem first.
 async fn diagnosed(message: String, ctx: &WindowsPushContext<'_>) -> PushFailure {
-    let diag = match exec(
+    let diag = match exec_with_input(
         &ctx.target,
         &encoded_command(&diagnostic_ps()),
+        Vec::new(),
         Duration::from_secs(30),
     )
     .await

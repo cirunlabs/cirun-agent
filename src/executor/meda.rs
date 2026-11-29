@@ -601,7 +601,8 @@ mod windows_tests {
 
         let calls = ssh.calls();
         let programs: Vec<&str> = calls.iter().map(|c| c.program.as_str()).collect();
-        assert_eq!(programs, ["ssh", "ssh", "ssh", "ssh"], "{calls:#?}");
+        // One probe, then one session that writes the script and starts it.
+        assert_eq!(programs, ["ssh", "ssh"], "{calls:#?}");
         for c in &calls {
             assert!(c.args.contains(&"cirun@10.99.0.6".to_string()));
         }
@@ -614,17 +615,17 @@ mod windows_tests {
         assert!(decode_encoded_command(&remote(1))
             .contains("New-Item -ItemType Directory -Force -Path 'C:\\cirun'"));
 
-        // No scp: the script travels inside SSH commands, so neither the scp
-        // protocol (legacy vs SFTP) nor Windows path handling matters.
+        // No scp: the script is streamed as base64 on the session's stdin,
+        // so neither the scp protocol nor Windows path handling matters.
         let mut want = vec![0xEF, 0xBB, 0xBF];
         want.extend_from_slice(b"Write-Output 'provision'\r\n");
         assert_eq!(
-            crate::test_support::uploaded_script(&calls),
+            crate::test_support::uploaded_script(&ssh, 2),
             want,
             "UTF-8 BOM so Windows PowerShell reads it as UTF-8"
         );
 
-        let start = decode_encoded_command(&remote(3));
+        let start = decode_encoded_command(&remote(1));
         for needle in [
             "C:\\cirun\\provision.ps1",
             "C:\\cirun\\provision.log",
@@ -648,8 +649,8 @@ mod windows_tests {
             crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
         );
 
-        // SSH probe, mkdir, script write, task start succeed; the VM then reboots.
-        ssh.offline_after(4);
+        // SSH probe and the write-and-start session succeed; the VM then reboots.
+        ssh.offline_after(2);
         exec.provision(&windows_spec()).await.unwrap();
         // Any later poll-side check of the runner must still see it alive.
         assert_eq!(
@@ -659,7 +660,7 @@ mod windows_tests {
 
         assert_eq!(
             ssh.calls().len(),
-            4,
+            2,
             "no SSH after the task started: {:#?}",
             ssh.calls()
         );
@@ -671,8 +672,8 @@ mod windows_tests {
     }
 
     /// cmd.exe (the default SSH shell on Server Core) rejects command lines
-    /// over 8191 characters. A large script must still arrive byte for byte,
-    /// split across commands that each stay under the limit.
+    /// over 8191 characters. A large script must still arrive byte for byte
+    /// in one session whose command stays under the limit.
     #[tokio::test]
     async fn large_script_arrives_intact_in_commands_under_the_cmd_limit() {
         let ssh = FakeSsh::install().await;
@@ -695,6 +696,7 @@ mod windows_tests {
         let mut want = vec![0xEF, 0xBB, 0xBF];
         want.extend_from_slice(spec.provision_script.as_bytes());
         assert!(want.len() > 100_000);
-        assert_eq!(crate::test_support::uploaded_script(&calls), want);
+        assert_eq!(calls.len(), 2, "one probe plus one session");
+        assert_eq!(crate::test_support::uploaded_script(&ssh, 2), want);
     }
 }
