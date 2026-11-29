@@ -48,6 +48,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
+          # The build is valid whatever the smoke test's outcome; without
+          # this a failing leg never saves it and every rerun is cold.
+          cache-on-failure: true
 
       - name: Verify docker daemon
         run: |
@@ -177,6 +180,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
+          # The build is valid whatever the smoke test's outcome; without
+          # this a failing leg never saves it and every rerun is cold.
+          cache-on-failure: true
 
       - name: Build cirun-agent (release)
         run: cargo build --release --locked
@@ -232,6 +238,9 @@ jobs:
           # inner-mac's runner is requested only after the linux agent
           # has stopped; the pickup budget starts then.
           AFTER_JOB: wait for the linux agent to stop
+          # Under TCG the runner container needs minutes to download and
+          # register the GitHub runner before the job can start.
+          PICKUP_SECS: 600
         run: .github/scripts/wait-for-inner-job.sh "inner (mac docker)"
 
       - name: Capture cirun-agent log
