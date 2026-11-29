@@ -185,14 +185,42 @@ impl SshTarget {
 /// remote command silently hung mid-output vs. SSH itself was the one
 /// holding the channel open after `echo` already printed its result.
 pub async fn exec(target: &SshTarget, remote_cmd: &str, timeout: Duration) -> Result<String> {
+    exec_inner(target, remote_cmd, None, timeout).await
+}
+
+/// [`exec`], with `input` written to the remote command's stdin and stdin
+/// then closed, so the remote side reads it to end-of-file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn exec_with_input(
+    target: &SshTarget,
+    remote_cmd: &str,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<String> {
+    exec_inner(target, remote_cmd, Some(input), timeout).await
+}
+
+async fn exec_inner(
+    target: &SshTarget,
+    remote_cmd: &str,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<String> {
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let start = std::time::Instant::now();
-    let mut child = target
-        .ssh_cmd(remote_cmd)
-        .spawn()
-        .map_err(|e| anyhow!("SSH spawn error: {}", e))?;
+    let mut cmd = target.ssh_cmd(remote_cmd);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|e| anyhow!("SSH spawn error: {}", e))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+            // Dropping stdin closes it: the remote reader sees end-of-file.
+        });
+    }
 
     let stdout = child
         .stdout

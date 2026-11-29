@@ -31,6 +31,10 @@ if [ -e "$FAKE_SSH_DIR/offline_after" ] && \
    [ "$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")" -gt "$(cat "$FAKE_SSH_DIR/offline_after")" ]; then
   echo "Connection reset" >&2; exit 255
 fi
+# Windows commands get their input on stdin: keep it, one file per ssh call.
+case "${@: -1}" in
+  powershell*) cat > "$FAKE_SSH_DIR/stdin-$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")" ;;
+esac
 echo 4242
 echo CIRUN-TASK-STARTED
 "#;
@@ -225,26 +229,12 @@ pub fn decode_encoded_command(cmd: &str) -> String {
     String::from_utf16(&units).unwrap()
 }
 
-/// The file a Windows VM ends up with at `C:\cirun\provision.ps1`, rebuilt
-/// from the base64 chunks the agent's SSH commands write, in order.
-pub fn uploaded_script(calls: &[Call]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for c in calls.iter().filter(|c| c.program == "ssh") {
-        let cmd = c.args.last().unwrap();
-        if !cmd.contains("-EncodedCommand ") {
-            continue;
-        }
-        let ps = decode_encoded_command(cmd);
-        if !ps.contains("C:\\cirun\\provision.ps1") || !ps.contains("FromBase64String('") {
-            continue;
-        }
-        if ps.contains("'Create'") {
-            out.clear();
-        }
-        let b64 = ps.split("FromBase64String('").nth(1).unwrap();
-        out.extend(base64_decode(b64.split('\'').next().unwrap()));
-    }
-    out
+/// The file a Windows VM ends up with at `C:\\cirun\\provision.ps1`: the
+/// base64 the agent streamed on stdin of the n-th (1-based) ssh call.
+pub fn uploaded_script(ssh: &FakeSsh, n: usize) -> Vec<u8> {
+    let raw = std::fs::read_to_string(ssh.dir.path().join(format!("stdin-{n}"))).unwrap();
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    base64_decode(&clean)
 }
 
 fn base64_decode(b64: &str) -> Vec<u8> {
