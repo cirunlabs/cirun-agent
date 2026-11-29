@@ -9,7 +9,7 @@ use crate::meda::models::{
     VmRunRequest,
 };
 
-const DEFAULT_API_URL: &str = "http://127.0.0.1:7777/api/v1";
+pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7777/api/v1";
 const CONNECT_TIMEOUT: u64 = 10; // 10 seconds
 const MAX_TIMEOUT: u64 = 300; // 5 minutes
 const DEFAULT_RETRY_AFTER_SECS: u64 = 10;
