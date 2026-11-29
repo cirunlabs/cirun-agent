@@ -232,7 +232,7 @@ is red, which is the truthful result.
 | cirun-smoke-host, linux | 99 s | 55 s (red: image bug above) |
 | cirun-smoke-inner, linux | 34 s | 2-5 s (fails at the docker check) |
 | gate (wait for the linux agent to stop) | n/a | 58-121 s, waiting only |
-| cirun-smoke-host, macOS | 296-500 s, served nothing | 326-456 s, serves inner-mac |
+| cirun-smoke-host, macOS | 296-500 s, served nothing | 326-730 s, serves inner-mac |
 | cirun-smoke-inner, mac | 34 s (on the linux agent) | 20-28 s (on the macOS agent) |
 
 The ubuntu/macOS build and test jobs vary by 10-20 s between identical
@@ -240,13 +240,14 @@ runs (runner hardware); they stay under a minute.
 
 ## Still above 1 minute, and why
 
-- **cirun-smoke-host, macOS, 5.5-7.5 min.** Every part is emulated
+- **cirun-smoke-host, macOS, 5.5-12 min** (3 runs: 326, 456, 730 s). Every part is emulated
   CPU work for a VM nested in a VM without hardware virtualisation:
   brew install of qemu 24-42 s, VM boot to docker ready 1 min 50 s to
-  2 min 40 s, image pull and unpack 60-92 s, then the agent starts the
+  3 min 50 s, image pull and unpack 60-226 s, then the agent starts the
   runner container, which downloads and registers the GitHub runner
-  under emulation, 78-98 s before the job starts, and the job itself
-  18-27 s. The leg now also includes the time to serve its own runner,
+  under emulation, 78-165 s before the job starts, and the job itself
+  18-55 s. The spread is the runner: the same commit on a slower
+  macOS host took twice as long in every emulated step. The leg now also includes the time to serve its own runner,
   which it never did before. Not done, next candidates: cache the
   provisioned VM disk with the runner image already in it (keyed on
   the image digest) to skip the pull and first-boot provisioning; the
