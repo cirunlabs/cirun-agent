@@ -113,6 +113,9 @@ pub struct HttpRequest {
 pub struct FakeApi {
     pub base_url: String,
     requests: Arc<Mutex<Vec<HttpRequest>>>,
+    /// Once set, a started VM answers this many `GET /vms/<name>` and then
+    /// 404s, as if it was deleted behind the agent's back.
+    vanish_after: Arc<Mutex<Option<usize>>>,
 }
 
 impl FakeApi {
@@ -123,6 +126,8 @@ impl FakeApi {
         let requests = Arc::new(Mutex::new(Vec::<HttpRequest>::new()));
         let log = requests.clone();
         let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        let vanish_after: Arc<Mutex<Option<usize>>> = Arc::default();
+        let vanish = vanish_after.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -177,7 +182,16 @@ impl FakeApi {
                     (200, images_json.to_string())
                 } else if line.starts_with("GET ") && path.contains("/vms/") {
                     let name = path.rsplit('/').next().unwrap_or_default().to_string();
-                    if started.lock().unwrap().contains(&name) {
+                    let alive = started.lock().unwrap().contains(&name)
+                        && match vanish.lock().unwrap().as_mut() {
+                            Some(0) => false,
+                            Some(n) => {
+                                *n -= 1;
+                                true
+                            }
+                            None => true,
+                        };
+                    if alive {
                         (
                             200,
                             format!(r#"{{"name":"{name}","state":"running","ip":"{vm_ip}"}}"#),
@@ -200,7 +214,16 @@ impl FakeApi {
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
-        Self { base_url, requests }
+        Self {
+            base_url,
+            requests,
+            vanish_after,
+        }
+    }
+
+    /// See [`FakeApi::vanish_after`].
+    pub fn vanish_after(&self, gets: usize) {
+        *self.vanish_after.lock().unwrap() = Some(gets);
     }
 
     pub fn requests(&self) -> Vec<HttpRequest> {

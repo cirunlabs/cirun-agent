@@ -35,6 +35,8 @@ const SSH_ATTEMPTS: usize = 120;
 const SSH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 pub struct WindowsPushContext<'a> {
+    /// Asked between SSH attempts whether the VM still exists.
+    pub meda: &'a crate::meda::client::MedaClient,
     pub vm_name: &'a str,
     pub vm_ip: &'a str,
     pub target: SshTarget,
@@ -51,9 +53,7 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
         SSH_ATTEMPTS,
         SSH_RETRY_DELAY.as_secs()
     );
-    wait_for_ssh(&ctx.target, SSH_ATTEMPTS, SSH_RETRY_DELAY)
-        .await
-        .map_err(|e| failure(format!("SSH not reachable: {e}"), ctx, None))?;
+    wait_for_ssh_while_vm_exists(ctx).await?;
     log::info!("windows provision: vm={} SSH ready", ctx.vm_name);
 
     // One session: the script goes as base64 on stdin (ASCII, so no console
@@ -83,6 +83,35 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
         Ok(out) => Err(diagnosed(format!("task did not start: {out}"), ctx).await),
         Err(e) => Err(diagnosed(format!("start task: {e}"), ctx).await),
     }
+}
+
+/// [`wait_for_ssh`] one attempt at a time, stopping as soon as meda says
+/// the VM was deleted (otherwise a deleted VM keeps this task retrying SSH
+/// for the full budget).
+async fn wait_for_ssh_while_vm_exists(ctx: &WindowsPushContext<'_>) -> Result<(), PushFailure> {
+    let mut last = String::new();
+    for attempt in 1..=SSH_ATTEMPTS {
+        match wait_for_ssh(&ctx.target, 1, Duration::ZERO).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+        if let Ok(false) = ctx.meda.vm_exists(ctx.vm_name).await {
+            log::info!(
+                "windows provision: vm={} is gone (deleted); stopping SSH retries",
+                ctx.vm_name
+            );
+            return Err(failure(
+                format!("VM is gone (deleted while waiting for SSH): {last}"),
+                ctx,
+                None,
+            ));
+        }
+        if attempt < SSH_ATTEMPTS {
+            log::info!("SSH not ready (attempt {attempt}/{SSH_ATTEMPTS}): {last}");
+            tokio::time::sleep(SSH_RETRY_DELAY).await;
+        }
+    }
+    Err(failure(format!("SSH not reachable: {last}"), ctx, None))
 }
 
 /// Script bytes as uploaded: UTF-8 with a BOM.
