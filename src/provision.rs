@@ -249,6 +249,7 @@ pub async fn provision_single_runner(
 
     let spec = crate::executor::RunnerSpec {
         name: runner.name.clone(),
+        os: runner.os.clone(),
         provision_script: runner.provision_script.clone(),
         image: template_name.clone(),
         cpu: resources.cpu,

@@ -132,7 +132,8 @@ pub(super) fn build_run_request(
         cpus: Some(spec.cpu),
         disk_size: Some(format!("{}G", spec.disk_gb)),
         devices,
-        cold: spec.meda_cold_boot,
+        // Windows guests have no snapshot fast path: always cold-boot.
+        cold: spec.meda_cold_boot || is_windows(Some(&spec.os)),
     }
 }
 
@@ -251,6 +252,23 @@ impl Executor for MedaExecutor {
         )
         .map_err(|e| ProvisionError::transient(format!("ssh target: {e}")))?;
 
+        if is_windows(Some(&spec.os)) {
+            let ctx = crate::windows_push::WindowsPushContext {
+                vm_name: &spec.name,
+                vm_ip: &ip,
+                target,
+                script: &spec.provision_script,
+            };
+            return crate::windows_push::push_and_start(&ctx)
+                .await
+                .map_err(|f| {
+                    ProvisionError::transient_with(
+                        format!("provision script: {}", f.message),
+                        f.diagnostics,
+                    )
+                });
+        }
+
         let ctx = crate::provision_push::PushContext {
             vm_name: &spec.name,
             vm_ip: &ip,
@@ -311,6 +329,7 @@ mod gpu_wiring_tests {
 
     fn spec(gpu: GpuRequest) -> RunnerSpec {
         RunnerSpec {
+            os: "linux".into(),
             name: "cirun-test-vm".into(),
             provision_script: String::new(),
             image: "ubuntu:latest".into(),
@@ -397,6 +416,7 @@ mod linux_golden_tests {
 
     fn linux_spec() -> RunnerSpec {
         RunnerSpec {
+            os: "linux".into(),
             name: "cirun-golden-linux".into(),
             provision_script: "#!/bin/bash\necho provision\n".into(),
             image: "ubuntu-runner:latest".into(),
@@ -480,5 +500,91 @@ mod linux_golden_tests {
                  > /tmp/script_stdout.log 2> /tmp/script_stderr.log < /dev/null & echo $!"
             )
         );
+    }
+}
+
+/// Windows guests: cold boot, PowerShell over SSH, SYSTEM scheduled task.
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+    use crate::executor::{Executor, GpuRequest, RunnerLogin};
+    use crate::test_support::{decode_encoded_command, FakeApi, FakeSsh};
+
+    fn windows_spec() -> RunnerSpec {
+        RunnerSpec {
+            name: "cirun-win-1".into(),
+            os: "windows".into(),
+            provision_script: "Write-Output 'provision'\r\n".into(),
+            image: "win2022-runner:latest".into(),
+            cpu: 4,
+            memory_gb: 8,
+            disk_gb: 64,
+            gpu: GpuRequest::None,
+            docker_privileged: false,
+            docker_mount_socket: false,
+            meda_cold_boot: false,
+            login: RunnerLogin {
+                username: "cirun".into(),
+                password: "unused".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_provision_cold_boots_and_starts_the_script_as_a_system_task() {
+        let ssh = FakeSsh::install().await;
+        let api = FakeApi::start("10.99.0.6", r#"{"images":[]}"#).await;
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+
+        exec.provision(&windows_spec()).await.unwrap();
+
+        let run = api
+            .requests()
+            .into_iter()
+            .find(|r| r.line.starts_with("POST /api/v1/images/run "))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&run.body).unwrap();
+        assert_eq!(body["image"], "win2022-runner:latest");
+        assert_eq!(body["cold"], true, "Windows has no snapshot fast path");
+
+        let calls = ssh.calls();
+        let programs: Vec<&str> = calls.iter().map(|c| c.program.as_str()).collect();
+        assert_eq!(programs, ["ssh", "ssh", "scp", "ssh"], "{calls:#?}");
+        for c in &calls {
+            assert!(
+                c.args.contains(&"cirun@10.99.0.6".to_string())
+                    || c.args.last().unwrap().starts_with("cirun@10.99.0.6:")
+            );
+        }
+        let remote = |i: usize| calls[i].args.last().unwrap().clone();
+        assert_eq!(remote(0), "echo SSH-OK");
+
+        // Every command runs through powershell -EncodedCommand so it works
+        // whatever the default SSH shell is and needs no quoting.
+        assert!(remote(1).starts_with("powershell -NoProfile -NonInteractive -EncodedCommand "));
+        assert!(decode_encoded_command(&remote(1))
+            .contains("New-Item -ItemType Directory -Force -Path 'C:\\cirun'"));
+
+        assert_eq!(remote(2), "cirun@10.99.0.6:C:/cirun/provision.ps1");
+        let mut want = vec![0xEF, 0xBB, 0xBF];
+        want.extend_from_slice(b"Write-Output 'provision'\r\n");
+        assert_eq!(
+            ssh.upload(0),
+            want,
+            "UTF-8 BOM so Windows PowerShell reads it as UTF-8"
+        );
+
+        let start = decode_encoded_command(&remote(3));
+        for needle in [
+            "C:\\cirun\\provision.ps1",
+            "C:\\cirun\\provision.log",
+            "-UserId 'SYSTEM'",
+            "Register-ScheduledTask -TaskName 'cirun-provision'",
+            "Start-ScheduledTask -TaskName 'cirun-provision'",
+        ] {
+            assert!(start.contains(needle), "missing {needle:?} in:\n{start}");
+        }
     }
 }

@@ -27,6 +27,7 @@ pub struct FakeSsh {
 const FAKE_SSH: &str = r#"#!/bin/bash
 { echo "@@CALL ssh"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
 echo 4242
+echo CIRUN-TASK-STARTED
 "#;
 
 const FAKE_SCP: &str = r#"#!/bin/bash
@@ -197,4 +198,32 @@ impl FakeApi {
 pub fn meda_key_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     PathBuf::from(format!("{home}/.meda/ssh/id_ed25519"))
+}
+
+/// Decode the PowerShell inside `powershell ... -EncodedCommand <b64>`
+/// (base64 of UTF-16LE), so tests can read what a Windows VM was asked to run.
+pub fn decode_encoded_command(cmd: &str) -> String {
+    let b64 = cmd
+        .rsplit(' ')
+        .next()
+        .expect("encoded command has a payload");
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits: u32 = 0;
+    let mut nbits = 0;
+    let mut bytes = Vec::new();
+    for c in b64.bytes().filter(|c| *c != b'=') {
+        let v = alphabet.iter().position(|a| *a == c).expect("base64 char") as u32;
+        bits = (bits << 6) | v;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            bytes.push((bits >> nbits) as u8);
+            bits &= (1 << nbits) - 1;
+        }
+    }
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).unwrap()
 }
