@@ -30,9 +30,10 @@ const TASK_NAME: &str = "cirun-provision";
 /// Printed by the start command once the task is running.
 const STARTED_MARKER: &str = "CIRUN-TASK-STARTED";
 
-/// SSH readiness budget: a cold Windows boot runs first-boot setup
-/// (Cloudbase-Init, sshd start) before SSH answers.
-const SSH_ATTEMPTS: usize = 60;
+/// SSH readiness budget, at least 20 minutes: a Server 2025 cold boot runs
+/// first-boot setup (Cloudbase-Init creating the user, sshd start) before SSH
+/// answers. Each failed probe also spends up to its own connect timeout.
+const SSH_ATTEMPTS: usize = 120;
 const SSH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 pub struct WindowsPushContext<'a> {
@@ -52,9 +53,17 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
     tmp.write_all(&script_bytes(ctx.script))
         .map_err(|e| failure(format!("write tempfile: {e}"), ctx, None))?;
 
+    log::info!(
+        "windows provision: vm={} ip={} waiting for SSH (up to {} attempts, {}s apart)",
+        ctx.vm_name,
+        ctx.vm_ip,
+        SSH_ATTEMPTS,
+        SSH_RETRY_DELAY.as_secs()
+    );
     wait_for_ssh(&ctx.target, SSH_ATTEMPTS, SSH_RETRY_DELAY)
         .await
         .map_err(|e| failure(format!("SSH not reachable: {e}"), ctx, None))?;
+    log::info!("windows provision: vm={} SSH ready", ctx.vm_name);
 
     exec(
         &ctx.target,
@@ -67,12 +76,12 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
     copy_file(&ctx.target, tmp.path(), REMOTE_SCRIPT_SCP)
         .await
         .map_err(|e| failure(format!("scp: {e}"), ctx, None))?;
-
     log::info!(
-        "starting provision task: vm={} ip={}",
+        "windows provision: vm={} script copied to C:\\cirun\\provision.ps1 ({} bytes)",
         ctx.vm_name,
-        ctx.vm_ip
+        ctx.script.len()
     );
+
     let started = exec(
         &ctx.target,
         &encoded_command(&start_task_ps()),
@@ -81,7 +90,10 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
     .await;
     match started {
         Ok(out) if out.contains(STARTED_MARKER) => {
-            log::info!("provision task started: vm={}", ctx.vm_name);
+            log::info!(
+                "windows provision: vm={} task {TASK_NAME} started as SYSTEM, log C:\\cirun\\provision.log",
+                ctx.vm_name
+            );
             Ok(())
         }
         Ok(out) => Err(diagnosed(format!("task did not start: {out}"), ctx).await),
