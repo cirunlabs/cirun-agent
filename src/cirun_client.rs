@@ -1091,4 +1091,26 @@ mod poll_body_tests {
         .await;
         assert!(body.get("executor_oses").is_none(), "{body}");
     }
+
+    /// meda builds that do not report `os` yet: an image named like Windows
+    /// counts. A Linux image name never does.
+    #[tokio::test]
+    async fn meda_image_named_windows_without_os_advertises_windows() {
+        let body = poll_body(
+            r#"{"images":[{"name":"ubuntu","tag":"jammy"},{"name":"Windows-Server-2025","tag":"latest"}]}"#,
+        )
+        .await;
+        assert_eq!(
+            body["executor_oses"],
+            serde_json::json!({"meda": ["linux", "windows"]})
+        );
+    }
+
+    /// An explicit non-Windows `os` wins over a misleading name.
+    #[tokio::test]
+    async fn explicit_linux_os_wins_over_a_windows_like_name() {
+        let body =
+            poll_body(r#"{"images":[{"name":"windows-tools","tag":"x","os":"ubuntu"}]}"#).await;
+        assert!(body.get("executor_oses").is_none(), "{body}");
+    }
 }
