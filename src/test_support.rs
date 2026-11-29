@@ -217,6 +217,37 @@ pub fn decode_encoded_command(cmd: &str) -> String {
         .rsplit(' ')
         .next()
         .expect("encoded command has a payload");
+    let bytes = base64_decode(b64);
+    let units: Vec<u16> = bytes
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16(&units).unwrap()
+}
+
+/// The file a Windows VM ends up with at `C:\cirun\provision.ps1`, rebuilt
+/// from the base64 chunks the agent's SSH commands write, in order.
+pub fn uploaded_script(calls: &[Call]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in calls.iter().filter(|c| c.program == "ssh") {
+        let cmd = c.args.last().unwrap();
+        if !cmd.contains("-EncodedCommand ") {
+            continue;
+        }
+        let ps = decode_encoded_command(cmd);
+        if !ps.contains("C:\\cirun\\provision.ps1") || !ps.contains("FromBase64String('") {
+            continue;
+        }
+        if ps.contains("'Create'") {
+            out.clear();
+        }
+        let b64 = ps.split("FromBase64String('").nth(1).unwrap();
+        out.extend(base64_decode(b64.split('\'').next().unwrap()));
+    }
+    out
+}
+
+fn base64_decode(b64: &str) -> Vec<u8> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bits: u32 = 0;
     let mut nbits = 0;
@@ -231,9 +262,5 @@ pub fn decode_encoded_command(cmd: &str) -> String {
             bits &= (1 << nbits) - 1;
         }
     }
-    let units: Vec<u16> = bytes
-        .chunks(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    String::from_utf16(&units).unwrap()
+    bytes
 }

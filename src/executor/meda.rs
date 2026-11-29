@@ -601,12 +601,9 @@ mod windows_tests {
 
         let calls = ssh.calls();
         let programs: Vec<&str> = calls.iter().map(|c| c.program.as_str()).collect();
-        assert_eq!(programs, ["ssh", "ssh", "scp", "ssh"], "{calls:#?}");
+        assert_eq!(programs, ["ssh", "ssh", "ssh", "ssh"], "{calls:#?}");
         for c in &calls {
-            assert!(
-                c.args.contains(&"cirun@10.99.0.6".to_string())
-                    || c.args.last().unwrap().starts_with("cirun@10.99.0.6:")
-            );
+            assert!(c.args.contains(&"cirun@10.99.0.6".to_string()));
         }
         let remote = |i: usize| calls[i].args.last().unwrap().clone();
         assert_eq!(remote(0), "echo SSH-OK");
@@ -617,11 +614,12 @@ mod windows_tests {
         assert!(decode_encoded_command(&remote(1))
             .contains("New-Item -ItemType Directory -Force -Path 'C:\\cirun'"));
 
-        assert_eq!(remote(2), "cirun@10.99.0.6:C:/cirun/provision.ps1");
+        // No scp: the script travels inside SSH commands, so neither the scp
+        // protocol (legacy vs SFTP) nor Windows path handling matters.
         let mut want = vec![0xEF, 0xBB, 0xBF];
         want.extend_from_slice(b"Write-Output 'provision'\r\n");
         assert_eq!(
-            ssh.upload(0),
+            crate::test_support::uploaded_script(&calls),
             want,
             "UTF-8 BOM so Windows PowerShell reads it as UTF-8"
         );
@@ -650,8 +648,8 @@ mod windows_tests {
             crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
         );
 
-        // SSH probe, mkdir, task start succeed; the VM then reboots.
-        ssh.offline_after(3);
+        // SSH probe, mkdir, script write, task start succeed; the VM then reboots.
+        ssh.offline_after(4);
         exec.provision(&windows_spec()).await.unwrap();
         // Any later poll-side check of the runner must still see it alive.
         assert_eq!(
@@ -670,5 +668,33 @@ mod windows_tests {
             "VM must not be deleted: {:?}",
             api.requests()
         );
+    }
+
+    /// cmd.exe (the default SSH shell on Server Core) rejects command lines
+    /// over 8191 characters. A large script must still arrive byte for byte,
+    /// split across commands that each stay under the limit.
+    #[tokio::test]
+    async fn large_script_arrives_intact_in_commands_under_the_cmd_limit() {
+        let ssh = FakeSsh::install().await;
+        let api = FakeApi::start("10.99.0.8", r#"{"images":[]}"#).await;
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+        let mut spec = windows_spec();
+        spec.provision_script = (0..4000)
+            .map(|i| format!("Write-Output 'line {i} \u{e9}\u{2713}'\r\n"))
+            .collect();
+
+        exec.provision(&spec).await.unwrap();
+
+        let calls = ssh.calls();
+        for c in &calls {
+            let cmd = c.args.last().unwrap();
+            assert!(cmd.len() < 8191, "command of {} chars", cmd.len());
+        }
+        let mut want = vec![0xEF, 0xBB, 0xBF];
+        want.extend_from_slice(spec.provision_script.as_bytes());
+        assert!(want.len() > 100_000);
+        assert_eq!(crate::test_support::uploaded_script(&calls), want);
     }
 }
