@@ -21,8 +21,8 @@
 
 use std::time::Duration;
 
-use crate::provision_push::PushFailure;
-use crate::ssh::{copy_file, exec, test_connection, SshTarget};
+use crate::provision_push::{wait_for_ssh, PushFailure};
+use crate::ssh::{copy_file, exec, SshTarget};
 
 /// Where the script lands on the VM, as scp (forward slashes) sees it.
 const REMOTE_SCRIPT_SCP: &str = "C:/cirun/provision.ps1";
@@ -52,7 +52,7 @@ pub async fn push_and_start(ctx: &WindowsPushContext<'_>) -> Result<(), PushFail
     tmp.write_all(&script_bytes(ctx.script))
         .map_err(|e| failure(format!("write tempfile: {e}"), ctx, None))?;
 
-    wait_for_ssh(&ctx.target)
+    wait_for_ssh(&ctx.target, SSH_ATTEMPTS, SSH_RETRY_DELAY)
         .await
         .map_err(|e| failure(format!("SSH not reachable: {e}"), ctx, None))?;
 
@@ -159,26 +159,6 @@ fn base64(input: &[u8]) -> String {
         });
     }
     out
-}
-
-async fn wait_for_ssh(target: &SshTarget) -> Result<(), String> {
-    let mut last = String::from("no attempts made");
-    for attempt in 1..=SSH_ATTEMPTS {
-        match test_connection(target).await {
-            Ok(()) => {
-                log::info!("SSH ready (attempt {attempt}/{SSH_ATTEMPTS})");
-                return Ok(());
-            }
-            Err(e) => {
-                last = e.to_string();
-                if attempt < SSH_ATTEMPTS {
-                    log::info!("SSH not ready (attempt {attempt}/{SSH_ATTEMPTS}): {e}");
-                    tokio::time::sleep(SSH_RETRY_DELAY).await;
-                }
-            }
-        }
-    }
-    Err(last)
 }
 
 fn failure(message: String, ctx: &WindowsPushContext<'_>, vm_diag: Option<String>) -> PushFailure {

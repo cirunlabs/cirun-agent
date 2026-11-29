@@ -86,7 +86,7 @@ pub async fn push_and_run_detached(ctx: &PushContext<'_>) -> Result<u32, PushFai
 
     // 2. Wait for SSH to be ready. The VM's IP DHCP-leased before
     //    sshd was listening, so a few short retries are normal.
-    if let Err(msg) = wait_for_ssh(&ctx.target).await {
+    if let Err(msg) = wait_for_ssh(&ctx.target, 6, Duration::from_secs(5)).await {
         return Err(simple_failure(format!("SSH not reachable: {msg}"), ctx));
     }
 
@@ -197,23 +197,26 @@ fn simple_failure(message: String, ctx: &PushContext<'_>) -> PushFailure {
     }
 }
 
-/// SSH-readiness probe loop. Six tries with a 5s sleep between
-/// attempts (~30s budget). Returns the last error string if every
-/// attempt failed.
-async fn wait_for_ssh(target: &SshTarget) -> Result<(), String> {
-    const MAX_RETRIES: usize = 6;
+/// SSH-readiness probe loop: up to `max_retries` tries with `delay`
+/// between them (Linux meda/lume: 6 x 5s, ~30s). Returns the last error
+/// string if every attempt failed.
+pub(crate) async fn wait_for_ssh(
+    target: &SshTarget,
+    max_retries: usize,
+    delay: Duration,
+) -> Result<(), String> {
     let mut last_err: Option<String> = None;
-    for attempt in 1..=MAX_RETRIES {
+    for attempt in 1..=max_retries {
         match test_connection(target).await {
             Ok(()) => {
-                log::info!("✔ SSH ready (attempt {}/{})", attempt, MAX_RETRIES);
+                log::info!("✔ SSH ready (attempt {}/{})", attempt, max_retries);
                 return Ok(());
             }
             Err(e) => {
                 last_err = Some(e.to_string());
-                if attempt < MAX_RETRIES {
-                    log::info!("SSH not ready (attempt {}/{}): {}", attempt, MAX_RETRIES, e);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                if attempt < max_retries {
+                    log::info!("SSH not ready (attempt {}/{}): {}", attempt, max_retries, e);
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
