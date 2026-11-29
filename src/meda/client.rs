@@ -265,6 +265,18 @@ impl MedaClient {
         Ok(response.json::<ImageListResponse>().await?.images)
     }
 
+    /// Whether meda still has the VM: `Ok(false)` only on a 404, so a meda
+    /// that is down or erroring never reads as "deleted".
+    pub async fn vm_exists(&self, name: &str) -> Result<bool, MedaError> {
+        let url = format!("{}/vms/{}", self.base_url, name);
+        let response = self.client.get(&url).send().await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            s if s.is_success() => Ok(true),
+            s => Err(MedaError::ApiError(format!("get VM {name}: {s}"))),
+        }
+    }
+
     /// Get details of a specific VM
     pub async fn get_vm(&self, name: &str) -> Result<VmDetailResponse, MedaError> {
         info!("Getting VM details for {}", name);

@@ -304,6 +304,7 @@ impl Executor for MedaExecutor {
         if is_windows(Some(&spec.os)) {
             log::info!("windows provision: VM '{}' has IP {ip}", spec.name);
             let ctx = crate::windows_push::WindowsPushContext {
+                meda: &self.client,
                 vm_name: &spec.name,
                 vm_ip: &ip,
                 target,
@@ -698,5 +699,30 @@ mod windows_tests {
         assert!(want.len() > 100_000);
         assert_eq!(calls.len(), 2, "one probe plus one session");
         assert_eq!(crate::test_support::uploaded_script(&ssh, 2), want);
+    }
+
+    /// A VM deleted while the agent waits for its SSH (meda answers 404)
+    /// ends the provision at once instead of retrying SSH for 20 minutes.
+    #[tokio::test]
+    async fn vm_deleted_while_waiting_for_ssh_stops_the_retries() {
+        let ssh = FakeSsh::install().await;
+        ssh.offline_after(0);
+        let api = FakeApi::start("10.99.0.9", r#"{"images":[]}"#).await;
+        // Settle sees it running, the IP lookup finds it, then it is gone.
+        api.vanish_after(2);
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+
+        let started = std::time::Instant::now();
+        let err = exec.provision(&windows_spec()).await.unwrap_err();
+
+        assert!(err.to_string().contains("gone"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(ssh.calls().len(), 1, "one SSH probe, then stop");
     }
 }
