@@ -1,8 +1,8 @@
 //! Post-spawn lifecycle for Windows guests (meda): the Windows counterpart of
 //! [`crate::provision_push`], which stays the Linux path untouched.
 //!
-//! The VM's SSH server is Win32-OpenSSH with PowerShell as its shell and no
-//! bash. Steps:
+//! The VM's SSH server is Win32-OpenSSH (default shell cmd.exe or PowerShell,
+//! no bash). Steps:
 //!
 //!   1. wait for SSH (a cold Windows boot plus first-boot setup takes minutes),
 //!   2. create `C:\cirun`,

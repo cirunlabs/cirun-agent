@@ -9,20 +9,27 @@ the job, like a Linux VM.
 
 ## Host requirements
 
-- meda with Windows guest support, already installed and running
-  (`meda serve`). The agent uses an existing meda binary if it finds one and
-  installs nothing over it.
-- A meda image whose `GET /api/v1/images` entry has `"os": "windows"`, or,
-  when meda reports no `os`, whose name contains `windows` (any case). The
-  agent checks this on every poll; with no such image it serves Linux only and
-  sends exactly the poll body it always sent. `CIRUN_MEDA_WINDOWS=1` in the
-  agent's environment serves Windows regardless of the image list. The agent
-  logs `meda serves windows: yes (...)` / `no` whenever this changes.
+- The agent's `meda serve` must be a meda build with Windows guest support.
+  The agent uses an existing meda binary if it finds one and installs nothing
+  over it. meda fetches its pinned UEFI firmware (`CLOUDHV.fd`) itself.
+- The Windows image imported into that same meda (same asset dir the agent's
+  `meda serve` reads), from an installed raw disk:
+  `meda create-image meda-windows-test --from-disk <installed raw disk> --os windows`.
+  An image imported by a test harness into its own `MEDA_ASSET_DIR` is not
+  visible to the agent's meda.
+- Enable Windows with `CIRUN_MEDA_WINDOWS=1` in the agent's environment.
+  meda's `GET /api/v1/images` does not list images yet (it always returns an
+  empty list), so automatic detection cannot fire today. Once it lists images,
+  the agent serves Windows by itself when an entry has `"os": "windows"` or,
+  with no `os`, a name containing `windows` (any case). With neither, the
+  agent serves Linux only and sends exactly the poll body it always sent. The
+  agent logs `meda serves windows: yes (...)` / `no` whenever this changes.
 - Inside the image: OpenSSH Server running at boot, and first-boot setup
   (Cloudbase-Init) creating an administrator `cirun` that accepts meda's SSH
   key (`~/.meda/ssh/id_ed25519` of the user running the agent). PowerShell
   5.1 or later with the ScheduledTasks module (any Windows Server 2019+ or
-  Windows 10+ has it).
+  Windows 10+ has it). The SSH default shell may be cmd.exe or PowerShell:
+  the agent wraps every command in `powershell -EncodedCommand`.
 - meda reports the VM's reachable address as `ip` in `GET /api/v1/vms/<name>`,
   as it does for Linux VMs.
 
@@ -35,7 +42,6 @@ build or first-boot script (HKCU does not exist there):
 - OpenSSH Server: `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; Start-Service sshd; Set-Service sshd -StartupType Automatic`.
 - meda's public key in `$env:ProgramData\ssh\administrators_authorized_keys`, then
   `icacls $env:ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant Administrators:F /grant SYSTEM:F`.
-- PowerShell as the SSH default shell: `New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force`.
 - OOBE off, DWORDs under `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE`:
   `PrivacyConsentStatus=1`, `SkipMachineOOBE=1`, `ProtectYourPC=3`, `SkipUserOOBE=1`.
 - No passwords baked into the image. The provision script generates them per VM.
