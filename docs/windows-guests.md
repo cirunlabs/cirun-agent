@@ -32,6 +32,10 @@ the job, like a Linux VM.
   the agent wraps every command in `powershell -EncodedCommand`.
 - meda reports the VM's reachable address as `ip` in `GET /api/v1/vms/<name>`,
   as it does for Linux VMs.
+- `CIRUN_MEDA_BIN` (optional) points the agent at a specific meda binary.
+  The agent uses the meda API on port 7777 if it answers, whichever build that
+  is; otherwise it starts `meda serve --port 7777` itself and restarts it
+  whenever the API stops answering.
 
 ## Image requirements
 
@@ -89,45 +93,3 @@ jobs:
 
 `instance_type` is `<cpus>vcpu-<memory>gb-<disk>gb`. `machine_image` is the
 meda image name as passed to `meda run`.
-
-## Box dev rollout
-
-Build on the host from the branch:
-
-```bash
-git clone --branch feat/windows-meda-guests https://github.com/cirunlabs/cirun-agent
-cd cirun-agent && cargo build --release --locked
-install -m 0755 target/release/cirun-agent /usr/local/bin/cirun-agent
-```
-
-`/etc/cirun-agent/dev.env` (mode 0600, root):
-
-```bash
-CIRUN_API_URL=https://<dev-backend-host>/api/v1
-CIRUN_API_TOKEN=<dev agent token>
-CIRUN_MEDA_WINDOWS=1
-CIRUN_MEDA_BIN=/var/lib/meda-windows-src/target/release/meda
-HOME=/root
-```
-
-`HOME` must be the home whose `.meda/ssh/id_ed25519` the agent and meda use.
-Systemd drop-in `/etc/systemd/system/cirun-agent.service.d/windows-dev.conf`
-(keeps the token out of the process arguments; keep any other flags the
-existing unit passes, such as `--executors`):
-
-```ini
-[Service]
-EnvironmentFile=/etc/cirun-agent/dev.env
-ExecStart=
-ExecStart=/usr/local/bin/cirun-agent --verbose
-```
-
-The agent asks meda's API (`GET http://127.0.0.1:7777/api/v1/vms`) whether it
-is up. If it answers, the agent uses it as is, whichever meda build that is, so
-stop any older `meda serve` (or run the Windows build as its own unit). If it
-does not answer, the agent starts `meda serve --port 7777` from
-`CIRUN_MEDA_BIN`, waits up to 30 s for it, and checks every 10 s from then on,
-starting it again whenever the API stops answering. Then
-`systemctl daemon-reload && systemctl restart cirun-agent` and watch
-`journalctl -u cirun-agent -f` for `meda serves windows: yes (CIRUN_MEDA_WINDOWS=1)`
-and the `windows provision:` lines.
