@@ -27,9 +27,10 @@ the job, like a Linux VM.
 - Inside the image: OpenSSH Server running at boot, and first-boot setup
   (Cloudbase-Init) creating an administrator `cirun` that accepts meda's SSH
   key (`~/.meda/ssh/id_ed25519` of the user running the agent). PowerShell
-  5.1 or later with the ScheduledTasks module (any Windows Server 2019+ or
-  Windows 10+ has it). The SSH default shell may be cmd.exe or PowerShell:
-  the agent wraps every command in `powershell -EncodedCommand`.
+  5.1 or later (it runs the provision script). The SSH default shell must be
+  cmd.exe, which is Win32-OpenSSH's default: do not set `DefaultShell` to
+  PowerShell. scp must work for that user (Win32-OpenSSH's default
+  `Subsystem sftp sftp-server.exe` does).
 - meda reports the VM's reachable address as `ip` in `GET /api/v1/vms/<name>`,
   as it does for Linux VMs.
 - `CIRUN_MEDA_BIN` (optional) points the agent at a specific meda binary.
@@ -56,22 +57,31 @@ build or first-boot script (HKCU does not exist there):
    path), the image, and CPU, memory and disk from `instance_type`.
 2. Waits for `running`, then for an IP, then for SSH (up to 20 minutes; cold
    boot plus first-boot setup is slow).
-3. In one SSH session as `cirun`, sent as
-   `powershell -NoProfile -NonInteractive -EncodedCommand <base64>` (about
-   2.6k characters, under cmd.exe's 8191 limit):
-   - creates `C:\cirun`,
-   - writes the script, streamed as base64 on the session's stdin, to
-     `C:\cirun\provision.ps1` (UTF-8 with BOM) byte for byte (no scp),
-   - registers and starts the scheduled task `cirun-provision`, running the
-     script as SYSTEM with output in `C:\cirun\provision.log`.
+3. Starts the script without running PowerShell over SSH. Right after boot,
+   PowerShell's start and first module load can stall for minutes while
+   Defender and Windows Update do start-up work; cmd.exe, scp and
+   schtasks.exe do not.
+   - scp copies `cirun-provision.ps1` (the script, UTF-8 with BOM) and
+     `cirun-provision.xml` (the task definition, UTF-16LE) into the user's
+     home directory,
+   - one cmd.exe command moves the script to `C:\cirun\provision.ps1`,
+     creates the scheduled task `cirun-provision` with
+     `schtasks /create /xml` and starts it with `schtasks /run`. The task
+     runs the script as SYSTEM with no time limit, every output stream in
+     `C:\cirun\provision.log`.
      A scheduled task is used because Windows OpenSSH kills every process of
      a session when the session closes.
+   - The upload and the start command each have 60 seconds. If either fails
+     or times out, both are tried again on the same VM (3 tries, 10 seconds
+     apart) before the VM is given up. The agent logs how long each step took.
 4. Once the task has started, the job is handed off. The script may reboot
    the VM (interactive runner mode); the agent does not contact the VM again,
    and a reboot or SSH drop is not a failure. The VM is deleted only when
    cirun asks for it at the end of the job, as for Linux.
-5. If any step before that fails, it attaches the task state and the tail of
-   `C:\cirun\provision.log` to the error reported to cirun, then deletes the VM.
+5. If any step before that fails, it attaches the task state, the files in
+   `C:\cirun` and the home directory, and the tail of
+   `C:\cirun\provision.log` (collected with cmd.exe, not PowerShell) to the
+   error reported to cirun, then deletes the VM.
 
 ## .cirun.yml
 
