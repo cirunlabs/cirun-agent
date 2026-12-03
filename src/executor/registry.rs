@@ -82,6 +82,20 @@ impl Registry {
         out
     }
 
+    /// See [`super::ExecutorOses`].
+    pub async fn executor_oses(&self) -> super::ExecutorOses {
+        let mut out = super::ExecutorOses::new();
+        for (kind, exec) in &self.executors {
+            let extra = exec.extra_oses().await;
+            if !extra.is_empty() {
+                let mut all = vec![kind.produced_os()];
+                all.extend(extra);
+                out.insert(kind.name(), all);
+            }
+        }
+        out
+    }
+
     /// Aggregate count of running runners across every registered executor.
     /// Errors per-executor are logged and that executor counts as 0.
     pub async fn total_count_running(&self) -> usize {

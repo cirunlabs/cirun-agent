@@ -1,38 +1,46 @@
-use log::{error, info, warn};
+use log::{error, info};
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::{thread, time::Duration, time::SystemTime};
+use std::process::Command;
+use std::{time::Duration, time::SystemTime};
 
 use chrono::{DateTime, Utc};
 use std::path::Path;
 
-/// Check if meda serve process is currently running.
-/// Only callable on Linux (meda is a linux-only KVM helper); other platforms
-/// build it but never invoke it.
-#[allow(dead_code)]
-pub fn is_meda_running() -> bool {
-    Command::new("pgrep")
-        .arg("-f")
-        .arg("meda serve")
-        .stdout(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
+/// Find (or install) meda, make sure its API answers, and keep it answering.
 #[allow(dead_code)]
 pub async fn download_and_run_meda() {
-    // Spawn a blocking task to handle the file operations
-    let result = tokio::task::spawn_blocking(download_and_run_meda_internal).await;
-
-    // Handle the result
-    match result {
-        Ok(Ok(_)) => info!("Meda setup complete"),
-        Ok(Err(e)) => error!("Meda setup failed: {}", e),
-        Err(e) => error!("Task error: {}", e),
+    let binary = match tokio::task::spawn_blocking(find_or_install_meda).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return error!("Meda setup failed: {}", e),
+        Err(e) => return error!("Task error: {}", e),
+    };
+    let home_dir = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let mut serve = super::serve::MedaServe::new(
+        binary,
+        super::client::DEFAULT_API_URL,
+        MEDA_PORT,
+        PathBuf::from(home_dir).join(".meda/logs"),
+    );
+    match serve.ensure(MEDA_START_WAIT).await {
+        Ok(super::serve::Ensure::AlreadyServing) => {
+            info!(
+                "Meda API is answering at {}",
+                super::client::DEFAULT_API_URL
+            )
+        }
+        Ok(super::serve::Ensure::Started) => info!("Meda setup complete"),
+        Err(e) => error!("Meda setup failed: {}", e),
     }
+    tokio::spawn(serve.supervise(MEDA_PROBE_INTERVAL, MEDA_START_WAIT));
 }
+
+/// Port `meda serve` binds; matches `client::DEFAULT_API_URL`.
+const MEDA_PORT: u16 = 7777;
+/// How long a freshly started `meda serve` gets to answer.
+const MEDA_START_WAIT: Duration = Duration::from_secs(30);
+/// How often the supervisor checks that meda's API answers.
+const MEDA_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 // Function to clean up old log files
 pub fn cleanup_log_files(
@@ -129,7 +137,30 @@ pub fn cleanup_log_files(
 }
 
 #[allow(dead_code)]
-fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// `CIRUN_MEDA_BIN`: an explicit meda binary to run. Unset or empty: `None`,
+/// the agent searches the usual paths and installs meda if none is found.
+/// Set: that binary is used as is and nothing is installed; a missing file
+/// is an error rather than a reason to install over it.
+fn explicit_meda_binary(value: Option<String>) -> Result<Option<PathBuf>, String> {
+    match value.filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => {
+            let p = PathBuf::from(&v);
+            if p.is_file() {
+                Ok(Some(p))
+            } else {
+                Err(format!("CIRUN_MEDA_BIN={v} is not a file"))
+            }
+        }
+    }
+}
+
+fn find_or_install_meda() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(meda_binary) = explicit_meda_binary(std::env::var("CIRUN_MEDA_BIN").ok())? {
+        info!("Using meda from CIRUN_MEDA_BIN: {:?}", meda_binary);
+        return Ok(meda_binary);
+    }
+
     let install_dir = PathBuf::from(format!("{}/.meda", std::env::var("HOME")?));
     let meda_bin_path = install_dir.join("meda");
 
@@ -244,67 +275,32 @@ fn download_and_run_meda_internal() -> Result<(), Box<dyn std::error::Error + Se
     }
 
     // Use the found meda binary path
-    let meda_binary = found_meda.ok_or("Meda binary not found")?;
+    Ok(found_meda.ok_or("Meda binary not found")?)
+}
 
-    // Check if meda serve is already running
-    if is_meda_running() {
-        info!("Meda server is already running");
-    } else {
-        // Run "meda serve" in the background
-        info!("Starting 'meda serve' in the background...");
+#[cfg(test)]
+mod explicit_bin_tests {
+    use super::*;
 
-        // Spawn meda serve as a detached process with output redirected to log files
-        let home_dir = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let log_dir = PathBuf::from(&home_dir).join(".meda/logs");
-        fs::create_dir_all(&log_dir).unwrap_or_else(|e| {
-            warn!("Could not create log directory: {}", e);
-        });
-
-        let stdout_log = log_dir.join("meda-stdout.log");
-        let stderr_log = log_dir.join("meda-stderr.log");
-
-        let stdout_file = fs::File::create(&stdout_log).unwrap_or_else(|e| {
-            warn!("Could not create stdout log file: {}", e);
-            fs::File::create("/dev/null").expect("Failed to open /dev/null")
-        });
-
-        let stderr_file = fs::File::create(&stderr_log).unwrap_or_else(|e| {
-            warn!("Could not create stderr log file: {}", e);
-            fs::File::create("/dev/null").expect("Failed to open /dev/null")
-        });
-
-        let child = Command::new(&meda_binary)
-            .arg("serve")
-            .arg("--port")
-            .arg("7777")
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .spawn()?;
-
-        info!(
-            "Meda server started in the background with PID: {}",
-            child.id()
-        );
-        info!("Meda logs available at {:?}", log_dir);
-
-        // Give meda some time to start
-        thread::sleep(Duration::from_secs(5));
-
-        // Check if the process is still running
-        let is_running = Command::new("ps")
-            .arg("-p")
-            .arg(child.id().to_string())
-            .stdout(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-
-        if !is_running {
-            warn!(
-                "Meda process terminated immediately after starting. Check logs at {:?}",
-                stderr_log
-            );
-        }
+    #[test]
+    fn unset_means_search_and_install_as_before() {
+        assert_eq!(explicit_meda_binary(None).unwrap(), None);
+        assert_eq!(explicit_meda_binary(Some(String::new())).unwrap(), None);
     }
-    Ok(())
+
+    #[test]
+    fn existing_binary_is_used_as_is() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let p = f.path().display().to_string();
+        assert_eq!(
+            explicit_meda_binary(Some(p.clone())).unwrap(),
+            Some(PathBuf::from(p))
+        );
+    }
+
+    #[test]
+    fn missing_binary_is_an_error_not_an_install() {
+        let err = explicit_meda_binary(Some("/nonexistent/meda".into())).unwrap_err();
+        assert!(err.contains("CIRUN_MEDA_BIN"), "{err}");
+    }
 }

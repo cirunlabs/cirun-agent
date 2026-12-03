@@ -11,14 +11,19 @@ mod gpu;
 mod lume;
 #[cfg(target_os = "linux")]
 mod meda;
+mod poll_pace;
 mod provision;
 mod provision_push;
 mod reporting;
 mod script_cmd;
 mod service;
 mod ssh;
+#[cfg(all(test, target_os = "linux"))]
+mod test_support;
 #[cfg(target_os = "macos")]
 mod vm_provision;
+#[cfg(target_os = "linux")]
+mod windows_push;
 
 // TemplateConfig is only consumed by the macos lume template-name test below.
 #[cfg(all(test, target_os = "macos"))]
@@ -300,6 +305,8 @@ async fn main() {
     // Track runner names currently being provisioned to avoid spawning duplicates.
     let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let mut pace = crate::poll_pace::PollPace::new(Duration::from_secs(args.interval));
+
     // Main loop
     loop {
         // Drain completed provisioning results (non-blocking)
@@ -337,11 +344,13 @@ async fn main() {
             client.report_running_vms().await;
         }
 
+        let mut listed = std::collections::BTreeSet::new();
         match client
             .manage_runner_lifecycle(&mut provision_set, &mut in_flight)
             .await
         {
             Ok(response) => {
+                listed.extend(response.runners_to_provision.iter().map(|r| r.name.clone()));
                 info!(
                     "Attempted runners to provision: {}",
                     response.runners_to_provision.len()
@@ -386,7 +395,7 @@ async fn main() {
             }
         }
 
-        sleep(Duration::from_secs(args.interval)).await;
+        sleep(pace.next(&listed)).await;
     }
 }
 
