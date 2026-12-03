@@ -325,6 +325,7 @@ impl Executor for MedaExecutor {
                 vm_ip: &ip,
                 target,
                 script: &spec.provision_script,
+                start: crate::windows_push::StartPolicy::default(),
             };
             return crate::windows_push::push_and_start(&ctx)
                 .await
@@ -575,7 +576,7 @@ mod linux_golden_tests {
 mod windows_tests {
     use super::*;
     use crate::executor::{Executor, GpuRequest, RunnerLogin};
-    use crate::test_support::{decode_encoded_command, FakeApi, FakeSsh};
+    use crate::test_support::{FakeApi, FakeSsh};
 
     fn windows_spec() -> RunnerSpec {
         RunnerSpec {
@@ -618,39 +619,69 @@ mod windows_tests {
 
         let calls = ssh.calls();
         let programs: Vec<&str> = calls.iter().map(|c| c.program.as_str()).collect();
-        // One probe, then one session that writes the script and starts it.
-        assert_eq!(programs, ["ssh", "ssh"], "{calls:#?}");
+        // Probe, upload, then one session that starts the task.
+        assert_eq!(programs, ["ssh", "scp", "ssh"], "{calls:#?}");
+        let last = |i: usize| calls[i].args.last().unwrap().clone();
+        assert_eq!(last(0), "echo SSH-OK");
+        assert_eq!(last(1), "cirun@10.99.0.6:.", "scp into the user's home");
+
+        // Right after boot PowerShell can stall for minutes (Defender scans
+        // it and its modules), so nothing sent over SSH may start it.
         for c in &calls {
-            assert!(c.args.contains(&"cirun@10.99.0.6".to_string()));
+            let joined = c.args.join(" ").to_lowercase();
+            assert!(!joined.contains("powershell"), "{c:#?}");
         }
-        let remote = |i: usize| calls[i].args.last().unwrap().clone();
-        assert_eq!(remote(0), "echo SSH-OK");
 
-        // Every command runs through powershell -EncodedCommand so it works
-        // whatever the default SSH shell is and needs no quoting.
-        assert!(remote(1).starts_with("powershell -NoProfile -NonInteractive -EncodedCommand "));
-        assert!(decode_encoded_command(&remote(1))
-            .contains("New-Item -ItemType Directory -Force -Path 'C:\\cirun'"));
-
-        // No scp: the script is streamed as base64 on the session's stdin,
-        // so neither the scp protocol nor Windows path handling matters.
         let mut want = vec![0xEF, 0xBB, 0xBF];
         want.extend_from_slice(b"Write-Output 'provision'\r\n");
         assert_eq!(
-            crate::test_support::uploaded_script(&ssh, 2),
+            ssh.uploaded("cirun-provision.ps1"),
             want,
             "UTF-8 BOM so Windows PowerShell reads it as UTF-8"
         );
 
-        let start = decode_encoded_command(&remote(1));
+        assert_eq!(
+            last(2),
+            "mkdir \"C:\\cirun\" 2>nul & \
+move /y \"%USERPROFILE%\\cirun-provision.ps1\" \"C:\\cirun\\provision.ps1\" \
+&& schtasks /create /f /tn cirun-provision /xml \"%USERPROFILE%\\cirun-provision.xml\" \
+&& schtasks /run /tn cirun-provision \
+&& echo CIRUN-TASK-STARTED"
+        );
+    }
+
+    /// The task definition schtasks imports: UTF-16LE with a BOM (the format
+    /// Task Scheduler itself exports), run as SYSTEM with no time limit, and
+    /// an action that runs the script with every stream in the log.
+    #[tokio::test]
+    async fn task_definition_runs_the_script_as_system_without_a_time_limit() {
+        let ssh = FakeSsh::install().await;
+        let api = FakeApi::start("10.99.0.11", r#"{"images":[]}"#).await;
+        let exec = MedaExecutor::with_client(
+            crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
+        );
+
+        exec.provision(&windows_spec()).await.unwrap();
+
+        let raw = ssh.uploaded("cirun-provision.xml");
+        assert_eq!(&raw[..2], &[0xFF, 0xFE], "UTF-16LE BOM");
+        let units: Vec<u16> = raw[2..]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let xml = String::from_utf16(&units).unwrap();
         for needle in [
-            "C:\\cirun\\provision.ps1",
-            "C:\\cirun\\provision.log",
-            "-UserId 'SYSTEM'",
-            "Register-ScheduledTask -TaskName 'cirun-provision'",
-            "Start-ScheduledTask -TaskName 'cirun-provision'",
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
+            "<UserId>S-1-5-18</UserId>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<Command>powershell.exe</Command>",
+            "<Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+&quot;&amp; &apos;C:\\cirun\\provision.ps1&apos; *&gt; &apos;C:\\cirun\\provision.log&apos;&quot;</Arguments>",
         ] {
-            assert!(start.contains(needle), "missing {needle:?} in:\n{start}");
+            assert!(xml.contains(needle), "missing {needle:?} in:\n{xml}");
         }
     }
 
@@ -666,7 +697,7 @@ mod windows_tests {
             crate::meda::client::MedaClient::with_base_url(&api.base_url).unwrap(),
         );
 
-        // SSH probe and the write-and-start session succeed; the VM then reboots.
+        // SSH probe and the start session succeed; the VM then reboots.
         ssh.offline_after(2);
         exec.provision(&windows_spec()).await.unwrap();
         // Any later poll-side check of the runner must still see it alive.
@@ -677,7 +708,7 @@ mod windows_tests {
 
         assert_eq!(
             ssh.calls().len(),
-            2,
+            3,
             "no SSH after the task started: {:#?}",
             ssh.calls()
         );
@@ -688,11 +719,9 @@ mod windows_tests {
         );
     }
 
-    /// cmd.exe (the default SSH shell on Server Core) rejects command lines
-    /// over 8191 characters. A large script must still arrive byte for byte
-    /// in one session whose command stays under the limit.
+    /// A large script with non-ASCII text arrives byte for byte.
     #[tokio::test]
-    async fn large_script_arrives_intact_in_commands_under_the_cmd_limit() {
+    async fn large_script_arrives_intact() {
         let ssh = FakeSsh::install().await;
         let api = FakeApi::start("10.99.0.8", r#"{"images":[]}"#).await;
         let exec = MedaExecutor::with_client(
@@ -705,16 +734,10 @@ mod windows_tests {
 
         exec.provision(&spec).await.unwrap();
 
-        let calls = ssh.calls();
-        for c in &calls {
-            let cmd = c.args.last().unwrap();
-            assert!(cmd.len() < 8191, "command of {} chars", cmd.len());
-        }
         let mut want = vec![0xEF, 0xBB, 0xBF];
         want.extend_from_slice(spec.provision_script.as_bytes());
         assert!(want.len() > 100_000);
-        assert_eq!(calls.len(), 2, "one probe plus one session");
-        assert_eq!(crate::test_support::uploaded_script(&ssh, 2), want);
+        assert_eq!(ssh.uploaded("cirun-provision.ps1"), want);
     }
 
     /// A VM deleted while the agent waits for its SSH (meda answers 404)

@@ -26,23 +26,32 @@ pub struct FakeSsh {
 
 const FAKE_SSH: &str = r#"#!/bin/bash
 { echo "@@CALL ssh"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
+n=$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")
 # After `offline_after` ssh calls the VM is unreachable (rebooting).
-if [ -e "$FAKE_SSH_DIR/offline_after" ] && \
-   [ "$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")" -gt "$(cat "$FAKE_SSH_DIR/offline_after")" ]; then
+if [ -e "$FAKE_SSH_DIR/offline_after" ] && [ "$n" -gt "$(cat "$FAKE_SSH_DIR/offline_after")" ]; then
   echo "Connection reset" >&2; exit 255
 fi
-# Windows commands get their input on stdin: keep it, one file per ssh call.
-case "${@: -1}" in
-  powershell*) cat > "$FAKE_SSH_DIR/stdin-$(grep -c '^@@CALL ssh' "$FAKE_SSH_DIR/calls")" ;;
-esac
+# `hang_call(n)`: the n-th ssh call never finishes (a stuck remote command).
+if [ -e "$FAKE_SSH_DIR/hang-$n" ]; then exec sleep 600; fi
+# `respond(n, ..)`: the n-th ssh call prints this instead of the default.
+if [ -e "$FAKE_SSH_DIR/respond-$n" ]; then cat "$FAKE_SSH_DIR/respond-$n"; exit 0; fi
 echo 4242
 echo CIRUN-TASK-STARTED
 "#;
 
 const FAKE_SCP: &str = r#"#!/bin/bash
 { echo "@@CALL scp"; for a in "$@"; do printf '%s\n' "$a" | sed 's/^/@@ARG /'; done; } >> "$FAKE_SSH_DIR/calls"
-n=$(ls "$FAKE_SSH_DIR" | grep -c '^upload-')
-cp "${@: -2:1}" "$FAKE_SSH_DIR/upload-$n"
+# Sources are the arguments between `--` and the destination (last).
+args=("$@"); last=$((${#args[@]} - 1)); seen=0
+mkdir -p "$FAKE_SSH_DIR/remote"
+for ((i = 0; i < last; i++)); do
+  a="${args[$i]}"
+  if [ "$seen" = 1 ]; then
+    n=$(ls "$FAKE_SSH_DIR" | grep -c '^upload-')
+    cp "$a" "$FAKE_SSH_DIR/upload-$n"
+    cp "$a" "$FAKE_SSH_DIR/remote/$(basename "$a")"
+  elif [ "$a" = "--" ]; then seen=1; fi
+done
 "#;
 
 impl FakeSsh {
@@ -85,6 +94,21 @@ impl FakeSsh {
             }
         }
         calls
+    }
+
+    /// The n-th (1-based) `ssh` call never finishes.
+    pub fn hang_call(&self, n: usize) {
+        std::fs::write(self.dir.path().join(format!("hang-{n}")), "").unwrap();
+    }
+
+    /// The n-th (1-based) `ssh` call prints `stdout` and exits 0.
+    pub fn respond(&self, n: usize, stdout: &str) {
+        std::fs::write(self.dir.path().join(format!("respond-{n}")), stdout).unwrap();
+    }
+
+    /// Bytes of the last file uploaded with `scp` under this file name.
+    pub fn uploaded(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.dir.path().join("remote").join(name)).unwrap()
     }
 
     /// Bytes of the n-th file uploaded with `scp`.
@@ -267,45 +291,4 @@ impl FakeApi {
 pub fn meda_key_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     PathBuf::from(format!("{home}/.meda/ssh/id_ed25519"))
-}
-
-/// Decode the PowerShell inside `powershell ... -EncodedCommand <b64>`
-/// (base64 of UTF-16LE), so tests can read what a Windows VM was asked to run.
-pub fn decode_encoded_command(cmd: &str) -> String {
-    let b64 = cmd
-        .rsplit(' ')
-        .next()
-        .expect("encoded command has a payload");
-    let bytes = base64_decode(b64);
-    let units: Vec<u16> = bytes
-        .chunks(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    String::from_utf16(&units).unwrap()
-}
-
-/// The file a Windows VM ends up with at `C:\\cirun\\provision.ps1`: the
-/// base64 the agent streamed on stdin of the n-th (1-based) ssh call.
-pub fn uploaded_script(ssh: &FakeSsh, n: usize) -> Vec<u8> {
-    let raw = std::fs::read_to_string(ssh.dir.path().join(format!("stdin-{n}"))).unwrap();
-    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    base64_decode(&clean)
-}
-
-fn base64_decode(b64: &str) -> Vec<u8> {
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bits: u32 = 0;
-    let mut nbits = 0;
-    let mut bytes = Vec::new();
-    for c in b64.bytes().filter(|c| *c != b'=') {
-        let v = alphabet.iter().position(|a| *a == c).expect("base64 char") as u32;
-        bits = (bits << 6) | v;
-        nbits += 6;
-        if nbits >= 8 {
-            nbits -= 8;
-            bytes.push((bits >> nbits) as u8);
-            bits &= (1 << nbits) - 1;
-        }
-    }
-    bytes
 }
