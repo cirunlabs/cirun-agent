@@ -3,6 +3,32 @@
 
 use crate::Args;
 
+/// Command line the installed service runs: the options given to
+/// `--install-service` that change how the agent behaves.
+fn service_args(args: &Args, exe_path: &str) -> Vec<String> {
+    let api_token = args
+        .api_token
+        .as_ref()
+        .expect("API token is required for service installation");
+    let mut argv = vec![
+        exe_path.to_string(),
+        "--api-token".to_string(),
+        api_token.clone(),
+        "--interval".to_string(),
+        args.interval.to_string(),
+    ];
+    if args.verbose {
+        argv.push("--verbose".to_string());
+    }
+    if let Some(execs) = args.executors.as_ref() {
+        argv.extend(["--executors".to_string(), execs.clone()]);
+    }
+    if let Some(max) = args.max_runners {
+        argv.extend(["--max-runners".to_string(), max.to_string()]);
+    }
+    argv
+}
+
 pub fn install(args: &Args) {
     use std::fs;
 
@@ -11,20 +37,8 @@ pub fn install(args: &Args) {
     let exe_path = std::env::current_exe().expect("Failed to get current executable path");
     let exe_path_str = exe_path.to_str().expect("Failed to convert path to string");
 
-    let api_token = args
-        .api_token
-        .as_ref()
-        .expect("API token is required for service installation");
-    let mut cmd = format!("{} --api-token {}", exe_path_str, api_token);
-    if args.interval != 5 {
-        cmd.push_str(&format!(" --interval {}", args.interval));
-    }
-    if args.verbose {
-        cmd.push_str(" --verbose");
-    }
-    if let Some(execs) = args.executors.as_ref() {
-        cmd.push_str(&format!(" --executors {}", execs));
-    }
+    let argv = service_args(args, exe_path_str);
+    let cmd = argv.join(" ");
 
     if cfg!(target_os = "linux") {
         let service_path = "/etc/systemd/system/cirun-agent.service";
@@ -107,12 +121,7 @@ WantedBy=multi-user.target
     <string>io.cirun.agent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
-        <string>--api-token</string>
-        <string>{}</string>
-        <string>--interval</string>
-        <string>{}</string>
-{}{}    </array>
+{}    </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -129,21 +138,9 @@ WantedBy=multi-user.target
 </dict>
 </plist>
 "#,
-            exe_path_str,
-            api_token,
-            args.interval,
-            if args.verbose {
-                "        <string>--verbose</string>\n"
-            } else {
-                ""
-            },
-            match args.executors.as_ref() {
-                Some(execs) => format!(
-                    "        <string>--executors</string>\n        <string>{}</string>\n",
-                    execs
-                ),
-                None => String::new(),
-            },
+            argv.iter()
+                .map(|a| format!("        <string>{a}</string>\n"))
+                .collect::<String>(),
             home_dir,
             home_dir
         );
@@ -237,5 +234,21 @@ pub fn uninstall() {
     } else {
         eprintln!("Unsupported operating system");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn service_keeps_max_runners() {
+        let args = Args::parse_from(["cirun-agent", "--api-token", "t", "--max-runners", "1"]);
+        let argv = service_args(&args, "/usr/bin/cirun-agent");
+        assert!(
+            argv.windows(2).any(|w| w == ["--max-runners", "1"]),
+            "got {argv:?}"
+        );
     }
 }

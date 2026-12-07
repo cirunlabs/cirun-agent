@@ -50,24 +50,18 @@ jobs:
           docker version
           docker info | head -10
 
-      - name: Pull the runner image in the background
-        # The agent's `docker run` would pull it after the build and the
-        # agent start; pulling it now overlaps the ~15 s download with
-        # the build. The container is still created by the agent.
-        run: |
-          set -eu
-          images=$(sed -n 's/^ *machine_image: *"\(.*\)"/\1/p' .cirun.yml | sort -u)
-          test -n "$images"
-          for image in $images; do
-            echo "pulling $image"
-            nohup docker pull "$image" >> "$RUNNER_TEMP/runner-image-pull.log" 2>&1 &
-          done
-
+      # The runner image is deliberately not pre-pulled on this leg: the
+      # agent's own pull is the window in which a runner has been started
+      # but has no container yet, which --max-runners must still count.
       - name: Build cirun-agent (release)
+        run: cargo build --release --locked
+
+      - name: Record running runner containers every second
         run: |
-          cargo build --release --locked
-          echo "--- runner image pull so far ---"
-          cat "$RUNNER_TEMP/runner-image-pull.log"
+          nohup bash -c 'while :; do
+            echo "$(date +%T) $(docker ps -q --filter label=cirun.runner=true | wc -l)"
+            sleep 1
+          done' > "$RUNNER_TEMP/runner-count.log" 2>&1 &
 
       - name: Install cirun-agent as systemd service (from this branch)
         env:
@@ -77,7 +71,7 @@ jobs:
           AGENT="$PWD/target/release/cirun-agent"
           test -x "$AGENT"
           # sudo-rs (Ubuntu 26.04+) ignores a bare `-E`; name the variable.
-          sudo --preserve-env=CIRUN_API_TOKEN "$AGENT" --install-service
+          sudo --preserve-env=CIRUN_API_TOKEN "$AGENT" --install-service --max-runners 1
           for i in $(seq 1 15); do
             if systemctl is-active --quiet cirun-agent; then
               echo "cirun-agent active after ${i}s"
@@ -96,10 +90,38 @@ jobs:
           test -n "$AGENT_ID"
           echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
-      - name: Wait for inner (linux docker) to complete
+      - name: Wait for the three inner (linux docker) jobs to complete
+        id: wait
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .github/scripts/wait-for-inner-job.sh "inner (linux docker)"
+          # Jobs run one at a time, so the last one queues behind two others.
+          PICKUP_SECS: "300"
+        run: |
+          set -eu
+          for n in 1 2 3; do
+            .github/scripts/wait-for-inner-job.sh "inner (linux docker $n)"
+          done
+
+      # Runs even when the wait failed: too many runners can make an inner
+      # job fail first, and this names the actual cause.
+      - name: Check no more than one runner container ran at a time
+        if: always()
+        env:
+          WAIT_OUTCOME: ${{ steps.wait.outcome }}
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/runner-count.log"
+          echo "--- running runner containers, on each change ---"
+          awk '$2 != prev { print; prev = $2 }' "$log"
+          max=$(awk '{ print $2 }' "$log" | sort -n | tail -1)
+          if [ "$max" -gt 1 ]; then
+            echo "::error::$max runner containers ran at once with --max-runners 1"
+            exit 1
+          fi
+          # Once the jobs all ran, a peak of 0 means the sampler saw nothing.
+          if [ "$WAIT_OUTCOME" = "success" ]; then
+            test "$max" -eq 1
+          fi
 
       - name: Capture cirun-agent journal
         if: always()

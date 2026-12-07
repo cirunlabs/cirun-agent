@@ -23,8 +23,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Three jobs on one label: the linux host agent runs with
+  # --max-runners 1, so cirun asks it for three runners at once and it
+  # must serve them one at a time.
   inner-linux:
-    name: inner (linux docker)
+    name: inner (linux docker ${{ matrix.n }})
+    strategy:
+      matrix:
+        n: [1, 2, 3]
     runs-on:
       - cirun-agent-linux-docker--${{ github.run_id }}
     timeout-minutes: 15
