@@ -3,7 +3,7 @@
 //! and per-runner executor binding.
 
 use crate::api::{AgentInfo, ApiResponse, RunnerToProvision};
-use crate::provision::{provision_single_runner, ProvisionResult};
+use crate::provision::{provision_single_runner, ProvisionOutcome, ProvisionResult};
 use log::{debug, error, info, warn};
 use reqwest::{Client, Error};
 use serde_json::json;
@@ -563,7 +563,22 @@ impl CirunClient {
                         }
                         let sem = semaphore.clone();
                         let reg = Arc::clone(&self.registry);
-                        provision_set.spawn(provision_single_runner(runner, sem, reg));
+                        // Run in an inner task so a panic still comes back
+                        // as a failure naming the runner. A bare JoinError
+                        // has no name, so the runner would stay in flight
+                        // and hold a --max-runners slot forever.
+                        let name = runner.name.clone();
+                        provision_set.spawn(async move {
+                            tokio::spawn(provision_single_runner(runner, sem, reg))
+                                .await
+                                .unwrap_or_else(|e| ProvisionResult {
+                                    runner_name: name,
+                                    executor_kind: None,
+                                    outcome: ProvisionOutcome::failed(format!(
+                                        "provisioning task crashed: {e}"
+                                    )),
+                                })
+                        });
                     }
 
                     info!(
@@ -1021,6 +1036,53 @@ mod tests {
             .await;
 
         assert_eq!(poll(&mut client).await, vec!["cirun-r".to_string()]);
+    }
+
+    struct PanickingExecutor;
+
+    #[async_trait]
+    impl Executor for PanickingExecutor {
+        fn validate(&self, _spec: &RunnerSpec) -> Result<(), ProvisionError> {
+            Ok(())
+        }
+        async fn inspect(&self, _name: &str) -> Result<RunnerState, ProvisionError> {
+            Ok(RunnerState::Absent)
+        }
+        async fn spawn(&self, _spec: &RunnerSpec) -> Result<(), ProvisionError> {
+            panic!("executor bug");
+        }
+        async fn kill(&self, _name: &str) -> Result<(), ProvisionError> {
+            Ok(())
+        }
+        async fn list_owned(&self) -> Result<Vec<OwnedRunner>, ProvisionError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A crashed provisioning task must still report which runner it was
+    /// for, so the agent can release that runner's slot.
+    #[tokio::test]
+    async fn crashed_provision_reports_a_failure_for_its_runner() {
+        let (mut client, body) = client_with_stub().await;
+        let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
+        execs.insert(ExecutorKind::Docker, Arc::new(PanickingExecutor));
+        client.registry = Arc::new(Registry::from_executors(execs));
+        *body.lock().unwrap() = listing(&[make_runner("cirun-crash", "linux", Some("docker"))]);
+
+        let mut set = JoinSet::new();
+        let mut in_flight = std::collections::HashSet::new();
+        client
+            .manage_runner_lifecycle(&mut set, &mut in_flight)
+            .await
+            .expect("poll ok");
+
+        let result = set
+            .join_next()
+            .await
+            .expect("one task")
+            .expect("crash is reported as a result, not a JoinError");
+        assert_eq!(result.runner_name, "cirun-crash");
+        assert!(matches!(result.outcome, ProvisionOutcome::Failed { .. }));
     }
 
     /// Sanity: looking up a runner that was never bound falls back to the
