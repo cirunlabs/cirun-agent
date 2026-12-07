@@ -520,12 +520,14 @@ impl CirunClient {
             if !eligible_runners.is_empty() {
                 // Calculate available slots based on runner capacity
                 let available_slots = if let Some(max_runners) = self.max_runners {
-                    let running_count = self.registry.total_count_running().await;
-                    let slots = (max_runners as usize).saturating_sub(running_count);
+                    let (active, pending) = self.registry.capacity_usage(in_flight).await;
+                    let slots = (max_runners as usize).saturating_sub(active + pending);
                     info!(
-                        "Runner capacity: {}/{} running, {} slots available, {} requested",
-                        running_count,
+                        "Runner capacity: {}/{} occupied ({} active, {} provisioning), {} slots available, {} requested",
+                        active + pending,
                         max_runners,
+                        active,
+                        pending,
                         slots,
                         eligible_runners.len()
                     );
@@ -644,12 +646,14 @@ mod tests {
     /// success. Used to drive `delete_runner` without touching docker/lume.
     struct RecordingExecutor {
         killed: StdMutex<Vec<String>>,
+        listed: StdMutex<Vec<OwnedRunner>>,
     }
 
     impl RecordingExecutor {
         fn new() -> Self {
             Self {
                 killed: StdMutex::new(Vec::new()),
+                listed: StdMutex::new(Vec::new()),
             }
         }
     }
@@ -673,7 +677,7 @@ mod tests {
             Ok(())
         }
         async fn list_owned(&self) -> Result<Vec<OwnedRunner>, ProvisionError> {
-            Ok(Vec::new())
+            Ok(self.listed.lock().unwrap().clone())
         }
     }
 
@@ -908,6 +912,68 @@ mod tests {
         let mut names: Vec<_> = in_flight.into_iter().collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn provisioning_reserves_capacity_across_polls_until_it_completes() {
+        let (mut client, body) = client_with_stub().await;
+        client.max_runners = Some(1);
+        let first = make_runner("cirun-first", "linux", Some("docker"));
+        let second = make_runner("cirun-second", "linux", Some("docker"));
+        *body.lock().unwrap() = listing(&[first, second.clone()]);
+
+        let mut tasks = JoinSet::new();
+        let mut in_flight = std::collections::HashSet::new();
+        for _ in 0..3 {
+            client
+                .manage_runner_lifecycle(&mut tasks, &mut in_flight)
+                .await
+                .unwrap();
+            assert_eq!(in_flight, ["cirun-first".to_string()].into());
+        }
+
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        in_flight.clear();
+        client.in_flight.lock().unwrap().clear();
+        *body.lock().unwrap() = listing(&[second]);
+        client
+            .manage_runner_lifecycle(&mut tasks, &mut in_flight)
+            .await
+            .unwrap();
+        assert_eq!(in_flight, ["cirun-second".to_string()].into());
+    }
+
+    #[tokio::test]
+    async fn an_active_runner_does_not_also_consume_a_provisioning_reservation() {
+        let exec = Arc::new(RecordingExecutor::new());
+        *exec.listed.lock().unwrap() = vec![
+            OwnedRunner {
+                name: "cirun-running".into(),
+                state: RunnerState::Healthy,
+            },
+            OwnedRunner {
+                name: "cirun-starting".into(),
+                state: RunnerState::Starting,
+            },
+            OwnedRunner {
+                name: "cirun-terminated".into(),
+                state: RunnerState::Terminated {
+                    exit_code: None,
+                    last_logs: String::new(),
+                },
+            },
+        ];
+        let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
+        execs.insert(ExecutorKind::Docker, exec);
+        let registry = Registry::from_executors(execs);
+        let in_flight = [
+            "cirun-running".to_string(),
+            "cirun-starting".to_string(),
+            "cirun-before-registration".to_string(),
+        ]
+        .into();
+        assert_eq!(registry.capacity_usage(&in_flight).await, (2, 1));
     }
 
     #[tokio::test]
