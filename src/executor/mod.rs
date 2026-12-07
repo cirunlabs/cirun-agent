@@ -433,15 +433,6 @@ pub trait Executor: Send + Sync {
             }
         }
     }
-
-    /// Count of runners currently in `Healthy` state.
-    async fn count_running(&self) -> Result<usize, ProvisionError> {
-        let runners = self.list_owned().await?;
-        Ok(runners
-            .into_iter()
-            .filter(|r| r.state == RunnerState::Healthy)
-            .count())
-    }
 }
 
 #[cfg(test)]

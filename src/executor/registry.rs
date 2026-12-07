@@ -1,8 +1,8 @@
 //! Executor registry. Holds available executors per host, exposes lookup and
 //! aggregation operations (cross-executor list / count) used by the main loop.
 
-use super::{Executor, ExecutorFilter, ExecutorKind, OwnedRunner, ProvisionError};
-use std::collections::HashMap;
+use super::{Executor, ExecutorFilter, ExecutorKind, OwnedRunner, ProvisionError, RunnerState};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct Registry {
@@ -82,17 +82,17 @@ impl Registry {
         out
     }
 
-    /// Aggregate count of running runners across every registered executor.
-    /// Errors per-executor are logged and that executor counts as 0.
-    pub async fn total_count_running(&self) -> usize {
-        let mut total = 0;
-        for (kind, exec) in &self.executors {
-            match exec.count_running().await {
-                Ok(n) => total += n,
-                Err(e) => log::warn!("count_running({kind:?}) failed: {e}"),
+    /// Count active workloads and provisioning reservations not yet visible to an executor.
+    pub async fn capacity_usage(&self, in_flight: &HashSet<String>) -> (usize, usize) {
+        let mut active = 0;
+        let mut pending = in_flight.clone();
+        for (_, runner) in self.list_all().await {
+            if matches!(runner.state, RunnerState::Healthy | RunnerState::Starting) {
+                active += 1;
+                pending.remove(&runner.name);
             }
         }
-        total
+        (active, pending.len())
     }
 
     /// Cross-executor list. Returns `(kind, runner)` pairs so the caller can
