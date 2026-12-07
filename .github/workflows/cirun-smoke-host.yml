@@ -91,6 +91,7 @@ jobs:
           echo "AGENT_ID=$AGENT_ID" >> "$GITHUB_ENV"
 
       - name: Wait for the three inner (linux docker) jobs to complete
+        id: wait
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Jobs run one at a time, so the last one queues behind two others.
@@ -101,7 +102,12 @@ jobs:
             .github/scripts/wait-for-inner-job.sh "inner (linux docker $n)"
           done
 
+      # Runs even when the wait failed: too many runners can make an inner
+      # job fail first, and this names the actual cause.
       - name: Check no more than one runner container ran at a time
+        if: always()
+        env:
+          WAIT_OUTCOME: ${{ steps.wait.outcome }}
         run: |
           set -eu
           log="$RUNNER_TEMP/runner-count.log"
@@ -112,7 +118,10 @@ jobs:
             echo "::error::$max runner containers ran at once with --max-runners 1"
             exit 1
           fi
-          test "$max" -eq 1
+          # Once the jobs all ran, a peak of 0 means the sampler saw nothing.
+          if [ "$WAIT_OUTCOME" = "success" ]; then
+            test "$max" -eq 1
+          fi
 
       - name: Capture cirun-agent journal
         if: always()
