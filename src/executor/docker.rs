@@ -101,7 +101,12 @@ impl Executor for DockerExecutor {
     fn settle_timeout(&self) -> Duration {
         // Long enough to cover config.sh + sudo + svc.sh install on a fresh
         // container. The old 45s default was too short — see HANDOFF.md #1.
-        Duration::from_secs(120)
+        // On a native host the runner is up in 20-35s; an amd64 runner image
+        // under emulation (e.g. Docker on an arm64 Mac) needs 100-135s and
+        // sometimes more, which 120s cut off. Settle returns as soon as the
+        // runner is up, so the margin only costs time on a runner that
+        // never comes up.
+        Duration::from_secs(300)
     }
 
     /// Reject `image`/`name` values that could be smuggled past `docker run`'s
@@ -180,7 +185,7 @@ impl Executor for DockerExecutor {
         // loop then keeps `provision()` blocked, which keeps the runner in
         // the agent's `in_flight` set, which makes `handle_orphaned_runners`
         // refuse the racing delete. Empirically Runner.Listener appears
-        // 20-35s after `docker run` returns; settle_timeout is 120s.
+        // 20-35s after `docker run` returns; settle_timeout is 300s.
         if state == RunnerState::Healthy && !runner_listener_running(&self.client, name).await {
             state = RunnerState::Starting;
         }
