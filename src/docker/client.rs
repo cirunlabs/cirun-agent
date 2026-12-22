@@ -1,24 +1,45 @@
-use std::process::{Command, Stdio};
+use std::process::Output;
+use std::time::Duration;
 
 use log::{debug, info};
+use tokio::process::Command;
 
 use crate::docker::errors::DockerError;
 use crate::docker::models::{ContainerCommand, ContainerInfo, GpuSelection, RunnerContainerSpec};
 
 const DEFAULT_DOCKER_BIN: &str = "docker";
 
+/// Longest a quick docker command (`ps`, `rm -f`, `inspect`, `logs`,
+/// `exec`, `version`) may take. A healthy daemon answers in well under a
+/// second; a hung one never answers, and without a limit the agent's poll
+/// loop would wait on it forever.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Longest a `docker run` may take. It pulls the image first when it is not
+/// on the host, and CUDA images are several GB.
+const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// Thin wrapper around the `docker` CLI.
 ///
 /// Shells out instead of using bollard to avoid pulling in another dependency
 /// for the MVP. The argv it produces is deterministic and unit-tested.
+///
+/// Every command runs on tokio's process API with a time limit: one that
+/// does not finish in time is killed and returned as
+/// [`DockerError::TimedOut`], so a hung docker daemon cannot stall the
+/// agent.
 pub struct DockerClient {
     bin: String,
+    command_timeout: Duration,
+    run_timeout: Duration,
 }
 
 impl Default for DockerClient {
     fn default() -> Self {
         Self {
             bin: DEFAULT_DOCKER_BIN.to_string(),
+            command_timeout: COMMAND_TIMEOUT,
+            run_timeout: RUN_TIMEOUT,
         }
     }
 }
@@ -29,9 +50,48 @@ impl DockerClient {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // Reserved for future tests that need a non-default docker binary path.
     pub fn with_bin(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Use `timeout` for every command, `docker run` included.
+    #[cfg(test)]
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self {
+            command_timeout: timeout,
+            run_timeout: timeout,
+            ..self
+        }
+    }
+
+    /// Run `docker <args>` and return its output, whatever its exit status.
+    /// Killed and reported as [`DockerError::TimedOut`] if it takes longer
+    /// than the command time limit.
+    pub async fn output(&self, args: &[&str]) -> Result<Output, DockerError> {
+        self.exec(args, self.command_timeout).await
+    }
+
+    async fn exec<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        args: &[S],
+        limit: Duration,
+    ) -> Result<Output, DockerError> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(args).kill_on_drop(true);
+        // On timeout the `output()` future is dropped, which kills the child.
+        match tokio::time::timeout(limit, cmd.output()).await {
+            Ok(out) => Ok(out?),
+            Err(_) => Err(DockerError::TimedOut {
+                command: args
+                    .first()
+                    .map(|a| a.as_ref().to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                after: limit,
+            }),
+        }
     }
 
     /// Build the argv for `docker run` from a runner container spec.
@@ -111,7 +171,7 @@ impl DockerClient {
     }
 
     /// Run a runner container detached. Returns the container ID on success.
-    pub fn run_runner(&self, spec: &RunnerContainerSpec) -> Result<String, DockerError> {
+    pub async fn run_runner(&self, spec: &RunnerContainerSpec) -> Result<String, DockerError> {
         let argv = Self::build_run_argv(spec);
         // Never log the full argv: it carries `-e` env values and the
         // provision script (`bash -lc <script>`), which embed the GitHub
@@ -130,7 +190,7 @@ impl DockerClient {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let out = Command::new(&self.bin).args(&argv).output()?;
+        let out = self.exec(&argv, self.run_timeout).await?;
         if !out.status.success() {
             return Err(DockerError::CommandFailed {
                 code: out.status.code(),
@@ -146,14 +206,12 @@ impl DockerClient {
         Ok(id)
     }
 
-    pub fn stop_and_remove(&self, name: &str) -> Result<(), DockerError> {
+    pub async fn stop_and_remove(&self, name: &str) -> Result<(), DockerError> {
         // `docker rm -f` stops+removes; ignore the "no such container" case.
         // `--` argv separator prevents a `-flag`-shaped name being parsed as
         // an option (defence-in-depth — `DockerExecutor::validate` rejects
         // such names upstream).
-        let out = Command::new(&self.bin)
-            .args(["rm", "-f", "--", name])
-            .output()?;
+        let out = self.output(&["rm", "-f", "--", name]).await?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             // docker-ce on Linux emits lowercase ("error: no such container")
@@ -170,9 +228,12 @@ impl DockerClient {
         Ok(())
     }
 
-    pub fn list_runner_containers(&self, label: &str) -> Result<Vec<ContainerInfo>, DockerError> {
-        let out = Command::new(&self.bin)
-            .args([
+    pub async fn list_runner_containers(
+        &self,
+        label: &str,
+    ) -> Result<Vec<ContainerInfo>, DockerError> {
+        let out = self
+            .output(&[
                 "ps",
                 "-a",
                 "--filter",
@@ -180,7 +241,7 @@ impl DockerClient {
                 "--format",
                 "{{.Names}}\t{{.State}}",
             ])
-            .output()?;
+            .await?;
         if !out.status.success() {
             return Err(DockerError::CommandFailed {
                 code: out.status.code(),
@@ -204,11 +265,10 @@ impl DockerClient {
     }
 
     /// Verify the docker daemon is reachable and report `docker version` output.
-    pub fn ping(&self) -> Result<String, DockerError> {
-        let out = Command::new(&self.bin)
-            .args(["version", "--format", "{{.Server.Version}}"])
-            .stdin(Stdio::null())
-            .output()?;
+    pub async fn ping(&self) -> Result<String, DockerError> {
+        let out = self
+            .output(&["version", "--format", "{{.Server.Version}}"])
+            .await?;
         if !out.status.success() {
             return Err(DockerError::CommandFailed {
                 code: out.status.code(),
@@ -220,10 +280,13 @@ impl DockerClient {
 
     /// Run `docker run --rm --gpus all <image> nvidia-smi` and return stdout.
     /// Used by the `--docker-smoke-test` mode to validate GPU passthrough into a container.
-    pub fn smoke_test_gpu(&self, image: &str) -> Result<String, DockerError> {
-        let out = Command::new(&self.bin)
-            .args(["run", "--rm", "--gpus", "all", image, "nvidia-smi"])
-            .output()?;
+    pub async fn smoke_test_gpu(&self, image: &str) -> Result<String, DockerError> {
+        let out = self
+            .exec(
+                &["run", "--rm", "--gpus", "all", image, "nvidia-smi"],
+                self.run_timeout,
+            )
+            .await?;
         if !out.status.success() {
             return Err(DockerError::CommandFailed {
                 code: out.status.code(),

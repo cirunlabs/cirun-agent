@@ -47,7 +47,7 @@ pub struct CirunClient {
 }
 
 impl CirunClient {
-    pub fn new(
+    pub async fn new(
         base_url: &str,
         api_token: &str,
         agent: AgentInfo,
@@ -70,9 +70,9 @@ impl CirunClient {
             runner_executors: std::sync::Mutex::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             capacity_waits: Default::default(),
-            registry: Arc::new(crate::executor::registry::Registry::probe_filtered(
-                executor_filter,
-            )),
+            registry: Arc::new(
+                crate::executor::registry::Registry::probe_filtered(executor_filter).await,
+            ),
         }
     }
 

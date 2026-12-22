@@ -42,10 +42,13 @@ pub(crate) fn is_docker_not_found(stderr: &str) -> bool {
 /// runner binary is up. Any non-zero exit, including "container not
 /// running" or "pgrep missing", is treated as "not yet" so the settle
 /// loop keeps polling. Cheap (~50ms per call).
-fn runner_listener_running(bin: &str, container: &str) -> bool {
-    std::process::Command::new(bin)
-        .args(["exec", container, "pgrep", "-x", "Runner.Listener"])
-        .output()
+async fn runner_listener_running(
+    client: &crate::docker::client::DockerClient,
+    container: &str,
+) -> bool {
+    client
+        .output(&["exec", container, "pgrep", "-x", "Runner.Listener"])
+        .await
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -79,10 +82,17 @@ impl DockerExecutor {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_client(client: crate::docker::client::DockerClient) -> Self {
+        Self {
+            client: Arc::new(client),
+        }
+    }
+
     /// Cheap reachability check used by the registry probe. Returns the
     /// docker server version string on success.
-    pub fn client_ping(&self) -> Result<String, crate::docker::errors::DockerError> {
-        self.client.ping()
+    pub async fn client_ping(&self) -> Result<String, crate::docker::errors::DockerError> {
+        self.client.ping().await
     }
 }
 
@@ -117,16 +127,16 @@ impl Executor for DockerExecutor {
     async fn inspect(&self, name: &str) -> Result<RunnerState, ProvisionError> {
         // `docker inspect --format {{.State.Status}}` returns nonzero + "Error: No such ..."
         // when the container is gone. Translate that to Absent.
-        let bin = "docker";
-        let out = std::process::Command::new(bin)
-            .args([
+        let out = self
+            .client
+            .output(&[
                 "inspect",
                 "--format",
                 "{{.State.Status}} {{.State.ExitCode}}",
                 "--",
                 name,
             ])
-            .output()
+            .await
             .map_err(|e| ProvisionError::transient(format!("docker inspect: {e}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -146,9 +156,10 @@ impl Executor for DockerExecutor {
         let mut state = map_container_status(status);
         // Decorate Terminated with the real exit code + last 30 log lines.
         if let RunnerState::Terminated { .. } = state {
-            let logs = std::process::Command::new(bin)
-                .args(["logs", "--tail", "30", "--", name])
-                .output()
+            let logs = self
+                .client
+                .output(&["logs", "--tail", "30", "--", name])
+                .await
                 .map(|o| {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let e = String::from_utf8_lossy(&o.stderr);
@@ -170,7 +181,7 @@ impl Executor for DockerExecutor {
         // the agent's `in_flight` set, which makes `handle_orphaned_runners`
         // refuse the racing delete. Empirically Runner.Listener appears
         // 20-35s after `docker run` returns; settle_timeout is 120s.
-        if state == RunnerState::Healthy && !runner_listener_running(bin, name) {
+        if state == RunnerState::Healthy && !runner_listener_running(&self.client, name).await {
             state = RunnerState::Starting;
         }
         Ok(state)
@@ -196,6 +207,7 @@ impl Executor for DockerExecutor {
         };
         self.client
             .run_runner(&container_spec)
+            .await
             .map(|_| ())
             .map_err(|e| ProvisionError::transient(format!("docker run failed: {e}")))
     }
@@ -203,6 +215,7 @@ impl Executor for DockerExecutor {
     async fn kill(&self, name: &str) -> Result<(), ProvisionError> {
         self.client
             .stop_and_remove(name)
+            .await
             .map_err(|e| ProvisionError::transient(format!("docker rm: {e}")))
     }
 
@@ -210,6 +223,7 @@ impl Executor for DockerExecutor {
         let infos = self
             .client
             .list_runner_containers("cirun.runner=true")
+            .await
             .map_err(|e| ProvisionError::transient(format!("docker ps: {e}")))?;
         Ok(infos
             .into_iter()
@@ -368,5 +382,102 @@ mod tests {
         assert!(!is_docker_not_found(
             "permission denied while trying to connect"
         ));
+    }
+
+    /// A fake `docker` binary running `body`. It records its PID in
+    /// `<dir>/pid` so a test can check whether it was killed.
+    fn fake_docker(body: &str) -> (tempfile::TempDir, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("docker");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/bash\necho $$ > \"$(dirname \"$0\")/pid\"\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = bin.to_string_lossy().into_owned();
+        (dir, bin)
+    }
+
+    /// Runs `list_owned` on its own thread and runtime, so a call that blocks
+    /// forever cannot also block the test: the test gives up after `budget`.
+    fn list_owned_within(
+        exec: DockerExecutor,
+        budget: Duration,
+    ) -> Result<Result<Vec<OwnedRunner>, ProvisionError>, std::sync::mpsc::RecvTimeoutError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(exec.list_owned()));
+        });
+        rx.recv_timeout(budget)
+    }
+
+    /// True once `pid` has exited (gone, or a zombie waiting to be reaped).
+    fn process_exited(pid: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+    }
+
+    /// A hung docker daemon makes `docker ps` block forever. The poll loop
+    /// calls `list_owned` every iteration, so it must come back with an
+    /// error instead, and the stuck `docker` process must be killed.
+    #[test]
+    fn list_owned_gives_up_on_a_hung_docker_and_kills_it() {
+        let (dir, bin) = fake_docker("exec sleep 600");
+        let exec = DockerExecutor::with_client(
+            crate::docker::client::DockerClient::with_bin(bin)
+                .with_timeout(Duration::from_millis(500)),
+        );
+
+        let result = list_owned_within(exec, Duration::from_secs(10)).expect(
+            "list_owned still blocked on a hung `docker ps` after 10s; the poll loop would freeze",
+        );
+
+        let err = result.expect_err("a hung docker must be reported as an error");
+        assert!(
+            matches!(err, ProvisionError::Transient { .. }),
+            "expected a transient error, got {err:?}"
+        );
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_exited(pid.trim()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "hung docker (pid {}) was not killed",
+                pid.trim()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A slow daemon that does answer within the limit is not an error.
+    #[test]
+    fn list_owned_waits_for_a_slow_docker_that_finishes() {
+        let (_dir, bin) = fake_docker("sleep 1; printf 'cirun-r1\\trunning\\n'");
+        let exec = DockerExecutor::with_client(
+            crate::docker::client::DockerClient::with_bin(bin).with_timeout(Duration::from_secs(5)),
+        );
+
+        let runners = list_owned_within(exec, Duration::from_secs(10))
+            .expect("list_owned did not return")
+            .expect("a slow but finishing docker must succeed");
+
+        assert_eq!(
+            runners,
+            vec![OwnedRunner {
+                name: "cirun-r1".into(),
+                state: RunnerState::Healthy,
+            }]
+        );
     }
 }

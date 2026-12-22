@@ -7,6 +7,7 @@ mod docker;
 mod executor;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod gpu;
+mod liveness;
 #[cfg(target_os = "macos")]
 mod lume;
 #[cfg(target_os = "linux")]
@@ -123,6 +124,13 @@ struct Args {
 
 const MACOS_DEFAULT_MAX_RUNNERS: u32 = 2;
 
+/// How long the agent may go without finishing a poll-loop iteration (or,
+/// at startup, without reaching the loop) before it exits so the service
+/// manager restarts it. An iteration's slowest legitimate work is a few
+/// executor calls, each bounded by its own timeout (docker commands 2 min,
+/// meda/lume API 5 min, cirun API 15 s), so this only trips on a real hang.
+const POLL_STALL_LIMIT: Duration = Duration::from_secs(15 * 60);
+
 use bootstrap::{check_sshpass_installed, get_agent_info};
 
 #[tokio::main]
@@ -135,14 +143,14 @@ async fn main() {
         env::set_var("RUST_LOG", "info");
         env_logger::init();
         let client = crate::docker::client::DockerClient::new();
-        match client.ping() {
+        match client.ping().await {
             Ok(v) => info!("docker daemon ok, server={}", v),
             Err(e) => {
                 error!("docker daemon not reachable: {}", e);
                 std::process::exit(2);
             }
         }
-        match client.smoke_test_gpu(&args.docker_smoke_image) {
+        match client.smoke_test_gpu(&args.docker_smoke_image).await {
             Ok(out) => {
                 println!("{}", out);
                 info!("docker GPU smoke test passed");
@@ -176,6 +184,14 @@ async fn main() {
     env_logger::init();
     let version = env!("CARGO_PKG_VERSION");
     info!("Cirun Agent version: {}", version);
+
+    let watchdog = crate::liveness::Watchdog::start(POLL_STALL_LIMIT, |stalled| {
+        error!(
+            "Poll loop made no progress for {}s; exiting so the service manager restarts the agent",
+            stalled.as_secs()
+        );
+        std::process::exit(1);
+    });
 
     // sshpass is only required for the lume executor's SSH provisioning path.
     // Warn if missing on macOS but do not exit — docker dispatch (Docker Desktop)
@@ -258,7 +274,8 @@ async fn main() {
         agent_info,
         max_runners,
         &executor_filter,
-    );
+    )
+    .await;
 
     // Set up log cleanup parameters based on platform
     let home_dir = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
@@ -309,6 +326,7 @@ async fn main() {
 
     // Main loop
     loop {
+        watchdog.beat();
         // Drain completed provisioning results (non-blocking)
         let mut any_provision_succeeded = false;
         while let Some(result) = provision_set.try_join_next() {
