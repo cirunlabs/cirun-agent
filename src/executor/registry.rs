@@ -20,13 +20,13 @@ impl Registry {
     /// Construction failures (daemon down, binary missing) silently drop
     /// that executor — it just won't appear in the registry. Caller
     /// resolves missing executors as `BackendUnavailable`.
-    pub fn probe_filtered(filter: &ExecutorFilter) -> Self {
+    pub async fn probe_filtered(filter: &ExecutorFilter) -> Self {
         let mut executors: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
         if filter.allows(ExecutorKind::Docker) {
             // Docker works on any OS (Linux native, macOS via Docker Desktop) —
             // register if the daemon answers a ping.
             let docker = super::docker::DockerExecutor::new();
-            match docker.client_ping() {
+            match docker.client_ping().await {
                 Ok(v) => {
                     log::info!("docker daemon reachable: {v}");
                     executors.insert(ExecutorKind::Docker, Arc::new(docker));

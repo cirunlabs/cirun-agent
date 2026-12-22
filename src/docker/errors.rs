@@ -1,10 +1,19 @@
 use std::fmt;
 use std::io;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum DockerError {
     Io(io::Error),
-    CommandFailed { code: Option<i32>, stderr: String },
+    CommandFailed {
+        code: Option<i32>,
+        stderr: String,
+    },
+    /// `docker <command>` did not finish within `after` and was killed.
+    TimedOut {
+        command: String,
+        after: Duration,
+    },
 }
 
 impl fmt::Display for DockerError {
@@ -14,6 +23,11 @@ impl fmt::Display for DockerError {
             DockerError::CommandFailed { code, stderr } => {
                 write!(f, "docker command failed (code={code:?}): {stderr}")
             }
+            DockerError::TimedOut { command, after } => write!(
+                f,
+                "docker {command} timed out after {}s and was killed",
+                after.as_secs_f64()
+            ),
         }
     }
 }
