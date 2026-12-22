@@ -147,7 +147,7 @@ jobs:
   host-mac:
     name: host (macOS + docker via colima)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -202,6 +202,12 @@ jobs:
           docker version
           docker info | head -10
 
+      # Under x86 emulation pulling the runner image takes minutes; pull it
+      # before the agent starts so the pickup budget below covers the
+      # runner booting, not the download.
+      - name: Pre-pull the runner image
+        run: docker pull ghcr.io/cirunlabs/cirun-docker-runner-image:latest
+
       - name: Build cirun-agent (release)
         run: cargo build --release --locked
 
@@ -234,6 +240,8 @@ jobs:
       - name: Wait for inner (mac docker) to complete
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The runner container boots under x86 emulation (slow).
+          PICKUP_SECS: "900"
         run: .github/scripts/wait-for-inner-job.sh "inner (mac docker)"
 
       - name: Capture cirun-agent log

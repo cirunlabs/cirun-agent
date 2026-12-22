@@ -493,6 +493,10 @@ impl CirunClient {
                 .iter()
                 .partition(|r| self.pools.serves(r.extra_config.as_ref()));
             for runner in others {
+                info!(
+                    "Handing runner '{}' back to cirun: not in this agent's pools",
+                    runner.name
+                );
                 use crate::reporting::ProvisionReporter;
                 self.report(crate::reporting::ProvisionEvent::NotInPool {
                     runner_name: runner.name.clone(),
