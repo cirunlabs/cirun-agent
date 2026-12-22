@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use crate::meda::errors::MedaError;
 use crate::meda::models::{
-    VmCreateRequest, VmDetailResponse, VmInfo, VmListResponse, VmRunRequest,
+    ImageListResponse, ImageSummary, VmCreateRequest, VmDetailResponse, VmInfo, VmListResponse,
+    VmRunRequest,
 };
 
-const DEFAULT_API_URL: &str = "http://127.0.0.1:7777/api/v1";
+pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7777/api/v1";
 const CONNECT_TIMEOUT: u64 = 10; // 10 seconds
 const MAX_TIMEOUT: u64 = 300; // 5 minutes
 const DEFAULT_RETRY_AFTER_SECS: u64 = 10;
@@ -245,6 +246,35 @@ impl MedaClient {
 
         let vm_list = response.json::<VmListResponse>().await?;
         Ok(vm_list.vms)
+    }
+
+    /// List the images meda holds locally.
+    pub async fn list_images(&self) -> Result<Vec<ImageSummary>, MedaError> {
+        let url = format!("{}/images", self.base_url);
+        let response = self.client.get(&url).send().await?;
+        if !response.status().is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(MedaError::ApiError(format!(
+                "Failed to list images: {}",
+                error_text
+            )));
+        }
+        Ok(response.json::<ImageListResponse>().await?.images)
+    }
+
+    /// Whether meda still has the VM: `Ok(false)` only on a 404, so a meda
+    /// that is down or erroring never reads as "deleted".
+    pub async fn vm_exists(&self, name: &str) -> Result<bool, MedaError> {
+        let url = format!("{}/vms/{}", self.base_url, name);
+        let response = self.client.get(&url).send().await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            s if s.is_success() => Ok(true),
+            s => Err(MedaError::ApiError(format!("get VM {name}: {s}"))),
+        }
     }
 
     /// Get details of a specific VM

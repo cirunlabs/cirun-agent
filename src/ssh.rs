@@ -143,9 +143,9 @@ impl SshTarget {
         }
     }
 
-    /// Build an `scp <local> user@host:<remote>` Command. `--` separator same
-    /// reason as `ssh_cmd`.
-    fn scp_cmd(&self, local: &Path, remote: &str) -> Command {
+    /// Build an `scp <locals...> user@host:<remote>` Command. `--` separator
+    /// same reason as `ssh_cmd`.
+    fn scp_cmd(&self, locals: &[&Path], remote: &str) -> Command {
         let remote_arg = format!("{}:{}", self.destination(), remote);
         match &self.auth {
             SshAuth::Key(key_path) => {
@@ -154,8 +154,8 @@ impl SshTarget {
                     .arg(key_path)
                     .args(Self::ssh_options())
                     .arg("--")
-                    .arg(local)
-                    .arg(remote_arg)
+                    .args(locals)
+                    .arg(&remote_arg)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 c
@@ -168,8 +168,8 @@ impl SshTarget {
                     .args(Self::ssh_options())
                     .args(Self::ssh_password_options())
                     .arg("--")
-                    .arg(local)
-                    .arg(remote_arg)
+                    .args(locals)
+                    .arg(&remote_arg)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 c
@@ -185,14 +185,42 @@ impl SshTarget {
 /// remote command silently hung mid-output vs. SSH itself was the one
 /// holding the channel open after `echo` already printed its result.
 pub async fn exec(target: &SshTarget, remote_cmd: &str, timeout: Duration) -> Result<String> {
+    exec_inner(target, remote_cmd, None, timeout).await
+}
+
+/// [`exec`], with `input` written to the remote command's stdin and stdin
+/// then closed, so the remote side reads it to end-of-file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn exec_with_input(
+    target: &SshTarget,
+    remote_cmd: &str,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<String> {
+    exec_inner(target, remote_cmd, Some(input), timeout).await
+}
+
+async fn exec_inner(
+    target: &SshTarget,
+    remote_cmd: &str,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<String> {
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let start = std::time::Instant::now();
-    let mut child = target
-        .ssh_cmd(remote_cmd)
-        .spawn()
-        .map_err(|e| anyhow!("SSH spawn error: {}", e))?;
+    let mut cmd = target.ssh_cmd(remote_cmd);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|e| anyhow!("SSH spawn error: {}", e))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+            // Dropping stdin closes it: the remote reader sees end-of-file.
+        });
+    }
 
     let stdout = child
         .stdout
@@ -475,13 +503,24 @@ pub async fn test_connection(target: &SshTarget) -> Result<()> {
 
 /// Copy a local file to the remote via SCP.
 pub async fn copy_file(target: &SshTarget, local: &Path, remote: &str) -> Result<()> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(60),
-        target.scp_cmd(local, remote).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("SCP transfer timed out after 60s"))?
-    .map_err(|e| anyhow!("SCP spawn error: {}", e))?;
+    upload(target, &[local], remote, Duration::from_secs(60)).await
+}
+
+/// Copy local files to `remote` (a path, or a directory when several files
+/// are given) in one SCP session, bounded by `timeout`.
+pub async fn upload(
+    target: &SshTarget,
+    locals: &[&Path],
+    remote: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut cmd = target.scp_cmd(locals, remote);
+    // A timed-out transfer must not leave scp running.
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| anyhow!("SCP transfer timed out after {timeout:?}"))?
+        .map_err(|e| anyhow!("SCP spawn error: {}", e))?;
     if !output.status.success() {
         return Err(anyhow!(
             "SCP failed: {}",
@@ -490,7 +529,7 @@ pub async fn copy_file(target: &SshTarget, local: &Path, remote: &str) -> Result
     }
     info!(
         "✔ SCP transferred {:?} -> {}:{}",
-        local,
+        locals,
         target.destination(),
         remote
     );

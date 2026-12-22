@@ -180,6 +180,19 @@ pub fn executor_serves_os(kind: ExecutorKind, runner_os: &str) -> bool {
     runner_os.eq_ignore_ascii_case(kind.produced_os())
 }
 
+/// Per executor name, every runner OS it serves, listed only for executors
+/// that serve more than their [`ExecutorKind::produced_os`]. Sent as
+/// `executor_oses` on the poll body; empty means "omit the field".
+pub type ExecutorOses = std::collections::BTreeMap<&'static str, Vec<&'static str>>;
+
+/// [`executor_serves_os`], widened by the OSes advertised in `oses`.
+pub fn executor_serves_os_with(kind: ExecutorKind, runner_os: &str, oses: &ExecutorOses) -> bool {
+    executor_serves_os(kind, runner_os)
+        || oses
+            .get(kind.name())
+            .is_some_and(|v| v.iter().any(|o| o.eq_ignore_ascii_case(runner_os)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuRequest {
     None,
@@ -241,6 +254,10 @@ pub struct RunnerLogin {
 #[derive(Debug, Clone)]
 pub struct RunnerSpec {
     pub name: String,
+    /// Runner OS from the backend (`linux`, `macos`, `windows`). Meda boots
+    /// and provisions Windows guests differently; other executors ignore it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub os: String,
     pub provision_script: String,
     pub image: String,
     pub cpu: u32,
@@ -371,6 +388,12 @@ pub trait Executor: Send + Sync {
     }
     async fn run_post_spawn(&self, _spec: &RunnerSpec) -> Result<(), ProvisionError> {
         Ok(())
+    }
+    /// Runner OSes this executor can serve right now beyond
+    /// [`ExecutorKind::produced_os`] (meda: `windows` once a Windows image
+    /// is present). Re-checked on every poll.
+    async fn extra_oses(&self) -> Vec<&'static str> {
+        Vec::new()
     }
 
     // ── default-impl orchestration ───────────────────────────────

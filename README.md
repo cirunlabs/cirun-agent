@@ -107,6 +107,8 @@ Cirun-agent uses platform-specific virtualization:
 
 > **Note**: The agent automatically downloads and manages the VM platform, so there's no need to install Lume or Meda separately.
 
+Meda hosts can also run Windows runners when meda holds a Windows image; see [docs/windows-guests.md](docs/windows-guests.md).
+
 ## 💡 Usage Scenarios
 
 ### Self-Hosted CI/CD Runners

@@ -64,6 +64,7 @@ impl Executor for FakeExecutor {
 
 fn spec(name: &str) -> RunnerSpec {
     RunnerSpec {
+        os: "linux".into(),
         name: name.into(),
         provision_script: String::new(),
         image: "ubuntu:24.04".into(),

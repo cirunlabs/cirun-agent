@@ -165,6 +165,7 @@ mod tests {
 
     fn dummy_spec(gpu: GpuRequest) -> RunnerSpec {
         RunnerSpec {
+            os: "macos".into(),
             name: "r1".into(),
             provision_script: String::new(),
             image: "tmpl".into(),
