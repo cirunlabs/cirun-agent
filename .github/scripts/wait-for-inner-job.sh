@@ -14,14 +14,18 @@
 # compared with AGENT_ID. AGENT_MISMATCH=error (default) fails on a
 # mismatch; AGENT_MISMATCH=warn only reports it.
 #
-# Two budgets: if the job is still queued PICKUP_SECS after the agent
-# came up, cirun never handed the runner to an agent, so fail fast
-# instead of hanging; once picked up, it gets RUN_SECS to finish.
+# Three budgets: the inner run can sit pending in its concurrency group
+# with no jobs yet (behind an older run whose job is held by a runner
+# that is gone), so the job gets CREATE_SECS to appear. If it is then
+# still queued PICKUP_SECS after it appeared, cirun never handed the
+# runner to an agent, so fail fast instead of hanging; once picked up,
+# it gets RUN_SECS to finish.
 set -euo pipefail
 
 JOB_NAME="$1"
 AGENT_ID="${AGENT_ID:?AGENT_ID must be set}"
 AGENT_MISMATCH="${AGENT_MISMATCH:-error}"
+CREATE_SECS="${CREATE_SECS:-900}"
 PICKUP_SECS="${PICKUP_SECS:-120}"
 RUN_SECS="${RUN_SECS:-600}"
 POLL_SECS="${POLL_SECS:-2}"
@@ -52,11 +56,24 @@ done
 echo "inner run $run_id matches commit $GITHUB_SHA"
 
 start=$SECONDS
+created_at=""
 picked_up_at=""
 last=""
 while :; do
   state=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
     --jq ".jobs[] | select(.name==\"$JOB_NAME\") | \"\(.status) \(.conclusion)\"")
+  if [ -z "$state" ]; then
+    if [ $((SECONDS - start)) -ge "$CREATE_SECS" ]; then
+      echo "::error::$JOB_NAME not created after ${CREATE_SECS}s: inner run $run_id is still pending"
+      exit 1
+    fi
+    sleep "$POLL_SECS"
+    continue
+  fi
+  if [ -z "$created_at" ]; then
+    created_at=$SECONDS
+    echo "$((SECONDS - start))s $JOB_NAME created"
+  fi
   status=${state%% *}
   conclusion=${state#* }
   if [ "$state" != "$last" ]; then
@@ -73,8 +90,8 @@ while :; do
   if [ -z "$picked_up_at" ] && [ -n "$status" ] && [ "$status" != "queued" ]; then
     picked_up_at=$SECONDS
   fi
-  if [ -z "$picked_up_at" ] && [ $((SECONDS - start)) -ge "$PICKUP_SECS" ]; then
-    echo "::error::$JOB_NAME still queued after ${PICKUP_SECS}s: cirun never dispatched the runner to an agent"
+  if [ -z "$picked_up_at" ] && [ $((SECONDS - created_at)) -ge "$PICKUP_SECS" ]; then
+    echo "::error::$JOB_NAME still queued ${PICKUP_SECS}s after it was created: cirun never dispatched the runner to an agent"
     exit 1
   fi
   if [ -n "$picked_up_at" ] && [ $((SECONDS - picked_up_at)) -ge "$RUN_SECS" ]; then
