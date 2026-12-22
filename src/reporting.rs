@@ -55,6 +55,16 @@ pub enum ProvisionEvent {
         message: String,
         retry_after_secs: u64,
     },
+
+    /// The runner belongs to a pool this agent was not started for
+    /// (`--pools`). Never spawned; handed back so another agent claims it.
+    NotInPool {
+        runner_name: String,
+        /// `extra_config.pool` of the runner, if it has one.
+        pool: Option<String>,
+        /// This agent's `--pools`, comma-separated.
+        served_pools: String,
+    },
 }
 
 impl ProvisionEvent {
@@ -139,9 +149,8 @@ pub enum EventKind {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
-    /// Reserved — for low-priority events that should land in the
-    /// backend's audit log but not change the GitHub check-run status.
-    #[allow(dead_code)]
+    /// Low-priority events that should land in the backend's audit log
+    /// but not change the GitHub check-run status.
     Info,
     Warning,
     Error,
@@ -194,6 +203,34 @@ pub fn to_agent_event(ev: &ProvisionEvent, attempt: u32) -> Option<AgentEvent> {
                 severity: Severity::Warning,
                 title: "Host at capacity".into(),
                 message: message.clone(),
+                metadata,
+            })
+        }
+        // Sent as a host-at-capacity event: that is what makes cirun drop
+        // this agent's claim and keep the runner away from it for
+        // `retry_after_secs`, so an agent serving the pool claims it.
+        ProvisionEvent::NotInPool {
+            runner_name,
+            pool,
+            served_pools,
+        } => {
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("code".into(), serde_json::Value::from("NOT_IN_POOL"));
+            metadata.insert(
+                "retry_after_secs".into(),
+                serde_json::Value::from(crate::pool::HAND_BACK_SECS),
+            );
+            Some(AgentEvent {
+                runner_name: runner_name.clone(),
+                kind: EventKind::HostAtCapacity,
+                severity: Severity::Info,
+                title: "Not in this agent's pools".into(),
+                message: format!(
+                    "runner pool {} is not one of this agent's pools ({served_pools}); left for another agent",
+                    pool.as_deref()
+                        .map(|p| format!("'{p}'"))
+                        .unwrap_or_else(|| "(none)".into())
+                ),
                 metadata,
             })
         }

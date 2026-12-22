@@ -23,6 +23,9 @@ fn service_args(args: &Args, exe_path: &str) -> Vec<String> {
     if let Some(execs) = args.executors.as_ref() {
         argv.extend(["--executors".to_string(), execs.clone()]);
     }
+    if let Some(pools) = args.pools.as_ref() {
+        argv.extend(["--pools".to_string(), pools.clone()]);
+    }
     if let Some(max) = args.max_runners {
         argv.extend(["--max-runners".to_string(), max.to_string()]);
     }
@@ -248,6 +251,16 @@ mod tests {
         let argv = service_args(&args, "/usr/bin/cirun-agent");
         assert!(
             argv.windows(2).any(|w| w == ["--max-runners", "1"]),
+            "got {argv:?}"
+        );
+    }
+
+    #[test]
+    fn service_keeps_pools() {
+        let args = Args::parse_from(["cirun-agent", "--api-token", "t", "--pools", "a,b"]);
+        let argv = service_args(&args, "/usr/bin/cirun-agent");
+        assert!(
+            argv.windows(2).any(|w| w == ["--pools", "a,b"]),
             "got {argv:?}"
         );
     }

@@ -7,12 +7,11 @@
 #
 # Needs GH_TOKEN, GITHUB_REPOSITORY and GITHUB_SHA.
 #
-# AGENT_ID is the ID this host's cirun-agent logged at startup. Any
-# agent on the same cirun account can take the inner job, so a green
-# inner job alone does not show that the agent built from this commit
-# served it. After the job succeeds, its log ("Agent ID: ...") is
-# compared with AGENT_ID. AGENT_MISMATCH=error (default) fails on a
-# mismatch; AGENT_MISMATCH=warn only reports it.
+# AGENT_ID is the ID this host's cirun-agent logged at startup. A green
+# inner job alone does not show that this host's agent served it, so
+# after the job succeeds, the agent ID cirun wrote into the job's setup
+# block ("Agent ID: ...", the agent that claimed its runner) must equal
+# AGENT_ID.
 #
 # Three budgets: the inner run can sit pending in its concurrency group
 # with no jobs yet (behind an older run whose job is held by a runner
@@ -24,7 +23,6 @@ set -euo pipefail
 
 JOB_NAME="$1"
 AGENT_ID="${AGENT_ID:?AGENT_ID must be set}"
-AGENT_MISMATCH="${AGENT_MISMATCH:-error}"
 CREATE_SECS="${CREATE_SECS:-900}"
 PICKUP_SECS="${PICKUP_SECS:-120}"
 RUN_SECS="${RUN_SECS:-600}"
@@ -101,24 +99,31 @@ while :; do
   sleep "$POLL_SECS"
 done
 
-# The job log can lag the completed status by a few seconds.
+# Read the job's log through the jobs API. `gh run view --log` refuses
+# while any other job of the run is still in progress, which is the
+# normal case here (the linux jobs run one at a time), and newer gh
+# refuses to print this endpoint's output without a flag older gh lacks.
+# The log can lag the completed status by a few seconds.
+job_id=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
+  --jq ".jobs[] | select(.name==\"$JOB_NAME\") | .databaseId")
+runner=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id" --jq .runner_name)
 served_by=""
 deadline=$((SECONDS + 60))
-while [ -z "$served_by" ] && [ "$SECONDS" -lt "$deadline" ]; do
-  job_id=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json jobs \
-    --jq ".jobs[] | select(.name==\"$JOB_NAME\") | .databaseId")
-  served_by=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --job "$job_id" --log 2>/dev/null \
+while :; do
+  served_by=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" 2>/dev/null \
     | grep -o -m1 'Agent ID: [0-9a-f-]*' | cut -d' ' -f3 || true)
-  [ -n "$served_by" ] || sleep "$POLL_SECS"
+  [ -n "$served_by" ] && break
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "::error::no 'Agent ID:' line in the log of $JOB_NAME (job $job_id, runner $runner)"
+    exit 1
+  fi
+  sleep "$POLL_SECS"
 done
 if [ "$served_by" = "$AGENT_ID" ]; then
-  echo "$JOB_NAME was served by this host's agent ($AGENT_ID)"
+  echo "$JOB_NAME (runner $runner) was served by this host's agent ($AGENT_ID)"
   exit 0
 fi
-msg="$JOB_NAME was served by agent '${served_by:-unknown}', not this host's agent $AGENT_ID"
-if [ "$AGENT_MISMATCH" = "warn" ]; then
-  echo "::warning::$msg"
-  exit 0
-fi
-echo "::error::$msg"
+echo "::error::$JOB_NAME (runner $runner) was served by agent $served_by, not this host's agent $AGENT_ID"
 exit 1

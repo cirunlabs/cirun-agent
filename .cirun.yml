@@ -5,6 +5,10 @@
 # end-to-end witness for issue #14 — before this branch a macOS agent
 # silently dropped any `runner.os=linux` dispatch even with docker
 # available; with the fix it picks the runner up.
+#
+# `extra_config.pool` pins each pool to one host: the host workflow
+# starts each agent with `--pools <its pool>`, and an agent hands back
+# runners of any other pool.
 runners:
   - name: cirun-agent-linux-docker
     cloud: on_prem
@@ -14,6 +18,7 @@ runners:
     extra_config:
       executor: docker
       privileged: true
+      pool: smoke-linux
     labels:
       - cirun-agent-linux-docker
 
@@ -25,5 +30,6 @@ runners:
     extra_config:
       executor: docker
       privileged: true
+      pool: smoke-mac
     labels:
       - cirun-agent-mac-docker
