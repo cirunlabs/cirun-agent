@@ -13,6 +13,7 @@ mod lume;
 #[cfg(target_os = "linux")]
 mod meda;
 mod poll_pace;
+mod pool;
 mod provision;
 mod provision_push;
 mod reporting;
@@ -116,6 +117,16 @@ struct Args {
     /// docker backend and skips meda/lume download.
     #[arg(long, value_name = "LIST")]
     executors: Option<String>,
+
+    /// Comma-separated runner pools this agent serves. A runner's pool is
+    /// `extra_config.pool` in `.cirun.yml`. When set, the agent provisions
+    /// only runners of these pools and hands every other runner back to
+    /// cirun for another agent. When unset, it serves every runner.
+    ///
+    /// Example: `--pools gpu-a100` on a GPU host, so runners of other
+    /// pools on the same cirun account never land on it.
+    #[arg(long, value_name = "LIST")]
+    pools: Option<String>,
 
     /// Image to use for `--docker-smoke-test` (default: `nvidia/cuda:12.4.0-base-ubuntu22.04`).
     #[arg(long, default_value = "nvidia/cuda:12.4.0-base-ubuntu22.04")]
@@ -254,6 +265,18 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let pools = match crate::pool::Pools::parse(args.pools.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            error!("invalid --pools value: {e}");
+            std::process::exit(1);
+        }
+    };
+    match pools.names() {
+        Some(names) => info!("Serving runner pools: {names}"),
+        None => info!("Serving runners of every pool"),
+    }
+
     if let Some(raw) = args.executors.as_ref() {
         let mut names: Vec<&'static str> = crate::executor::ExecutorKind::ALL
             .iter()
@@ -274,6 +297,7 @@ async fn main() {
         agent_info,
         max_runners,
         &executor_filter,
+        pools,
     )
     .await;
 

@@ -44,6 +44,8 @@ pub struct CirunClient {
     /// Executors available on this host, probed once at startup. `Arc` so it
     /// can be cheaply cloned into per-runner provision tasks.
     pub registry: Arc<crate::executor::registry::Registry>,
+    /// Runner pools this agent serves (`--pools`).
+    pub pools: crate::pool::Pools,
 }
 
 impl CirunClient {
@@ -53,6 +55,7 @@ impl CirunClient {
         agent: AgentInfo,
         max_runners: Option<u32>,
         executor_filter: &crate::executor::ExecutorFilter,
+        pools: crate::pool::Pools,
     ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
@@ -73,6 +76,7 @@ impl CirunClient {
             registry: Arc::new(
                 crate::executor::registry::Registry::probe_filtered(executor_filter).await,
             ),
+            pools,
         }
     }
 
@@ -480,11 +484,33 @@ impl CirunClient {
                 json.runners_to_provision.len()
             );
 
+            // Hand back runners of pools this agent does not serve. cirun
+            // claimed each for this agent when it listed it, and keeps the
+            // claim while this agent polls, so silently skipping one would
+            // keep it from the agent that serves its pool.
+            let (served, others): (Vec<&RunnerToProvision>, Vec<&RunnerToProvision>) = json
+                .runners_to_provision
+                .iter()
+                .partition(|r| self.pools.serves(r.extra_config.as_ref()));
+            for runner in others {
+                info!(
+                    "Handing runner '{}' back to cirun: not in this agent's pools",
+                    runner.name
+                );
+                use crate::reporting::ProvisionReporter;
+                self.report(crate::reporting::ProvisionEvent::NotInPool {
+                    runner_name: runner.name.clone(),
+                    pool: crate::pool::runner_pool(runner.extra_config.as_ref()).map(String::from),
+                    served_pools: self.pools.names().unwrap_or_default(),
+                })
+                .await;
+            }
+
             // First, handle retry-exhausted runners (notify API, skip them).
             // Same agent-event funnel used elsewhere: emit a
             // ProvisionEvent::Failed and let the reporter impl build the
             // wire payload so cirun-go gets the consistent shape.
-            for runner in &json.runners_to_provision {
+            for runner in served.iter().copied() {
                 let current_attempts = self.get_retry_count(&runner.name);
                 if !self.should_retry(&runner.name, runner.max_retries) {
                     warn!(
@@ -511,9 +537,8 @@ impl CirunClient {
             // — which can race with the WINNING agent's still-running VM
             // and tear it down mid-job. Filtering here means the api only
             // ever hears from agents that can actually do the work.
-            let eligible_runners: Vec<RunnerToProvision> = json
-                .runners_to_provision
-                .iter()
+            let eligible_runners: Vec<RunnerToProvision> = served
+                .into_iter()
                 .filter(|r| self.should_retry(&r.name, r.max_retries))
                 .filter(|r| {
                     if in_flight.contains(&r.name) {
@@ -636,6 +661,7 @@ impl crate::reporting::ProvisionReporter for CirunClient {
                 | ProvisionEvent::Failed { runner_name, .. } => {
                     waits.clear(runner_name, "host accepted the provision attempt")
                 }
+                ProvisionEvent::NotInPool { .. } => {}
             }
         }
         let attempt = match &event {
@@ -644,7 +670,7 @@ impl crate::reporting::ProvisionReporter for CirunClient {
                 0
             }
             ProvisionEvent::Failed { runner_name, .. } => self.increment_retry(runner_name),
-            ProvisionEvent::AtCapacity { .. } => 0,
+            ProvisionEvent::AtCapacity { .. } | ProvisionEvent::NotInPool { .. } => 0,
         };
 
         // WIRE: build the generic AgentEvent and post it through the
@@ -728,6 +754,7 @@ mod tests {
             in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             capacity_waits: Default::default(),
             registry,
+            pools: Default::default(),
         }
     }
 
@@ -855,8 +882,9 @@ mod tests {
     }
 
     /// Minimal HTTP stub of the cirun api: answers every request with the
-    /// JSON currently in `body`. Returns the base url and the body handle.
-    async fn stub_api() -> (String, Arc<StdMutex<String>>) {
+    /// JSON currently in `body`. Returns the base url, the body handle and
+    /// the body of every request received.
+    async fn stub_api() -> (String, Arc<StdMutex<String>>, Arc<StdMutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let body = Arc::new(StdMutex::new(
             r#"{"runners_to_provision":[],"runners_to_delete":[]}"#.to_string(),
@@ -864,12 +892,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let shared = Arc::clone(&body);
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let received = Arc::clone(&requests);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
                 let shared = Arc::clone(&shared);
+                let received = Arc::clone(&received);
                 tokio::spawn(async move {
                     // Read headers, then the declared body, before replying.
                     let mut buf = Vec::new();
@@ -888,6 +919,8 @@ mod tests {
                                 .and_then(|v| v.trim().parse::<usize>().ok())
                                 .unwrap_or(0);
                             if buf.len() >= end + 4 + len {
+                                let req = String::from_utf8_lossy(&buf[end + 4..]).into_owned();
+                                received.lock().unwrap().push(req);
                                 break;
                             }
                         }
@@ -902,7 +935,7 @@ mod tests {
                 });
             }
         });
-        (url, body)
+        (url, body, requests)
     }
 
     fn listing(runners: &[RunnerToProvision]) -> String {
@@ -912,7 +945,7 @@ mod tests {
                 json!({
                     "name": r.name, "provision_script": r.provision_script,
                     "image": r.image, "os": r.os, "login": {"username": "runner", "password": "p"},
-                    "executor": r.executor,
+                    "executor": r.executor, "extra_config": r.extra_config,
                 })
             })
             .collect();
@@ -920,12 +953,81 @@ mod tests {
     }
 
     async fn client_with_stub() -> (CirunClient, Arc<StdMutex<String>>) {
+        let (client, body, _) = client_with_recording_stub().await;
+        (client, body)
+    }
+
+    async fn client_with_recording_stub() -> (
+        CirunClient,
+        Arc<StdMutex<String>>,
+        Arc<StdMutex<Vec<String>>>,
+    ) {
         let mut execs: HashMap<ExecutorKind, Arc<dyn Executor>> = HashMap::new();
         execs.insert(ExecutorKind::Docker, Arc::new(RecordingExecutor::new()));
         let mut client = test_client(Arc::new(Registry::from_executors(execs)));
-        let (url, body) = stub_api().await;
+        let (url, body, requests) = stub_api().await;
         client.base_url = url;
-        (client, body)
+        (client, body, requests)
+    }
+
+    fn pooled_runner(name: &str, pool: Option<&str>) -> RunnerToProvision {
+        let mut r = make_runner(name, "linux", Some("docker"));
+        r.extra_config = pool.map(|p| json!({"executor": "docker", "pool": p}));
+        r
+    }
+
+    /// Runner names the agent handed back to cirun as not in its pools.
+    fn handed_back(requests: &StdMutex<Vec<String>>) -> Vec<String> {
+        let mut names: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+            .filter(|b| {
+                b["event"]["kind"] == "host_at_capacity"
+                    && b["event"]["metadata"]["code"] == "NOT_IN_POOL"
+            })
+            .filter_map(|b| b["event"]["runner_name"].as_str().map(String::from))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Two agents on one cirun account: cirun hands a runner to whichever
+    /// polls first. An agent started with `--pools` provisions only runners
+    /// of its pools and hands every other runner back, which releases
+    /// cirun's claim so the agent serving that pool gets it.
+    #[tokio::test]
+    async fn agent_with_pools_provisions_its_pools_and_hands_back_the_rest() {
+        let (mut client, body, requests) = client_with_recording_stub().await;
+        client.pools = crate::pool::Pools::parse(Some("smoke-linux")).unwrap();
+        *body.lock().unwrap() = listing(&[
+            pooled_runner("cirun-mine", Some("smoke-linux")),
+            pooled_runner("cirun-mac", Some("smoke-mac")),
+            pooled_runner("cirun-unpooled", None),
+        ]);
+
+        assert_eq!(poll(&mut client).await, vec!["cirun-mine".to_string()]);
+        assert_eq!(
+            handed_back(&requests),
+            vec!["cirun-mac".to_string(), "cirun-unpooled".to_string()]
+        );
+    }
+
+    /// Without `--pools` the agent serves every runner, as before.
+    #[tokio::test]
+    async fn agent_without_pools_serves_every_runner() {
+        let (mut client, body, requests) = client_with_recording_stub().await;
+        *body.lock().unwrap() = listing(&[
+            pooled_runner("cirun-a", Some("smoke-mac")),
+            pooled_runner("cirun-b", None),
+        ]);
+
+        assert_eq!(
+            poll(&mut client).await,
+            vec!["cirun-a".to_string(), "cirun-b".to_string()]
+        );
+        assert!(handed_back(&requests).is_empty());
     }
 
     async fn report_at_capacity(client: &CirunClient, name: &str, times: usize) {
@@ -1169,6 +1271,7 @@ mod poll_body_tests {
             in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             capacity_waits: Default::default(),
             registry: Arc::new(Registry::from_executors(execs)),
+            pools: Default::default(),
         };
         let mut set = JoinSet::new();
         let mut in_flight = std::collections::HashSet::new();
